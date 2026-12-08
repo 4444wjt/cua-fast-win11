@@ -2,7 +2,7 @@
 
 专为 **Windows 11** 上的 **Google Antigravity（反重力）** 打造（同时兼容标准 Windows 11 MCP 客户端）：融合静默 Manifest V3 扩展（**Engine A**：零弹窗、零抢焦点）与 `cua-driver --no-overlay` 原生 UIA（**Engine B**），支持单次调用 `run_browser_pipeline`、Top-6 高频 Schema 瘦身与 `>8.5 KB` 响应落盘（配合 Antigravity `0 ms` 内置 `read_file` 按行读取）。
 
-[English](./README.md) | **简体中文** | [QA 测试规范](./docs/TEST_SPECIFICATION.md) | [高速点击 Skill](./skills/fast-web-ui-click/SKILL.md) | [更新日志](./CHANGELOG.md)
+[English](./README.md) | **简体中文** | [速度提升实测](#架构与速度提升实测) | [QA 测试规范](./docs/TEST_SPECIFICATION.md) | [高速点击 Skill](./skills/fast-web-ui-click/SKILL.md) | [更新日志](./CHANGELOG.md)
 
 ## 仓库索引
 
@@ -61,7 +61,7 @@
   - **Engine A（`mode="extension"` 或 `http(s)://` 默认 `auto`）**：**0 弹窗、0 抢焦点**（浏览器最小化或被遮挡时仍稳定运行）。
   - **Engine B（`mode="uia"` 或 `<input type="file">`、`edge://`、`chrome://` 自动移交）**：仅在必须操作 Win32 原生对话框或系统页时短促唤醒窗口，并在完成后立即还原调用方 `HWND` 与任务栏置顶（`0x88`）。
 
-## 架构与实测基准
+## 架构与速度提升实测
 
 ```mermaid
 flowchart LR
@@ -70,14 +70,20 @@ flowchart LR
   Proxy -->|"原生文件窗 / mode='uia'"| EngineB["Engine B: cua-driver (--no-overlay + 焦点还原 + 0x88)"]
 ```
 
-Windows 11 真机实测数据（[VERIFIED_DUAL_ENGINE_E2E.json](./bench/VERIFIED_DUAL_ENGINE_E2E.json) 及真实浏览器验证）：
+Windows 11 真机实测对比（[VERIFIED_DUAL_ENGINE_E2E.json](./bench/VERIFIED_DUAL_ENGINE_E2E.json)、Engine B `fastExt` 与个人 Edge 实测）：
 
-| 验证项目 | 实测结果 |
-|---|---|
-| 工具 Schema 瘦身（`tools/list`） | 共 `64` 个工具，前 6 个高频工具合计 `8,678 B`（`run_browser_pipeline` 置首） |
-| Engine A（最小化 8 步压测闭环） | 内核 `510 ms` / 外层 `514 ms`，`remainedMinimized: true`，`focusStolen: false` |
-| Engine A（最小化后台临时标签检索并关闭） | 内核 `977 ms` / 外层 `979 ms`，`focusStolen: false`，`0` 标签残留 |
-| Engine B（被遮挡窗口 `mode="uia"` 还原） | 内核 `133 ms`–`1,406 ms`，`focusRestoredExact: true`，`trayExHex: "0x88"`，`overlayCount: 0` |
+| 方案路径 | 可控 SPA 门户 | 已登录个人浏览器 | 弹窗 / 焦点影响 | 实测提速倍数 |
+|---|---|---|---|---|
+| **内置 CDP 浏览器代理** | `212.64 s` 超时（被远程调试弹窗阻塞） | 不适用（无调试端口） | 调试弹窗卡死 | 基线失败 |
+| **多轮 Playwright / 原生 UIA** | `105.94 s`（纯页面操作 `42.01 s` / 8 次调用） | `194.03 s` 阻断（`@click` 失灵 + 前台锁） | 需抢焦点 / 卡死 | 基线（`1×`） |
+| **多轮 UIA 子代理（`v2`）** | 外层 `249.11 s`（内核 `12.31 s`） | 外层 `186.86 s`（内核 `6.89 s`） | 多轮读图 / 解遮挡 | 大模型往返税高 |
+| **`cua-fast-win11` Engine B（1-Call `fastExt` UIA）** | 外层 `20.21 s` / stdio **`10.14 s`**（仅发 `504 B`） | 外层 `41.11 s` / 内核 **`3.09 s`**（`133 ms` 单读） | 短促唤醒后精确还原 `HWND` 与任务栏（`0x88`） | 较 `v2` 快 **`12.3×`**（纯页面较 Playwright 快 **`5.4×`**） |
+| **`cua-fast-win11` Engine A（静默 MV3 最小化）** | **`0.51 s`**（内核 `510 ms` / 外层 `514 ms`，8 步） | **`0.98 s`** 检索关闭 / **`3.80 s`** 生产控制台闭环 | **0 弹窗、0 抢焦点** | 较 UIA 快 **`20×`** · 较 `v2` 快 **`49×`** · 较 Playwright 快 **`82×–206×`** |
+
+在 **Google Antigravity** 下提速核心原因：
+- **1-Call 折叠**：把 8–12 轮模型往返与审查税压缩为单次 `run_browser_pipeline` 调用（`Top-6` 高频 Schema 仅 `8,678 B`，在保留 `64` 个工具能力的同时锁住 KV 缓存）。
+- **零截图 DOM 后台直通**：Engine A 在扩展后台静默执行点击、输入、等待、读文本与关闭临时标签；仅系统文件弹窗或 `mode="uia"` 才由 Engine B 短暂接管并归还焦点。
+- **`>8.5 KB` 落盘配合 `0 ms` 切片读**：超长无障碍树无损写入磁盘，避免大模型上下文膨胀导致的 TTFT 飙升。
 
 ## 验证与开源许可
 

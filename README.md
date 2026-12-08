@@ -2,7 +2,7 @@
 
 Built for **Google Antigravity** on **Windows 11** (and compatible with standard Windows 11 MCP clients): dual-engine browser & UIA MCP combining a silent MV3 extension (**Engine A**: 0 popups, 0 focus steal) with `cua-driver --no-overlay` native UIA (**Engine B**), 1-call `run_browser_pipeline`, Top-6 eager schema dieting, and `>8.5 KB` spill protection.
 
-**English** | [简体中文](./README.zh-CN.md) | [QA Spec](./docs/TEST_SPECIFICATION.md) | [Fast-Click Skill](./skills/fast-web-ui-click/SKILL.md) | [Changelog](./CHANGELOG.md)
+**English** | [简体中文](./README.zh-CN.md) | [Speedup Benchmarks](#speedup-benchmarks-windows-11-measured) | [QA Spec](./docs/TEST_SPECIFICATION.md) | [Fast-Click Skill](./skills/fast-web-ui-click/SKILL.md) | [Changelog](./CHANGELOG.md)
 
 ## Repository Index
 
@@ -61,7 +61,7 @@ Run multi-step workflows in a single tool call:
   - **Engine A (`mode="extension"` / default `auto` on `http(s)://`)**: **0 popups, 0 focus steal** (runs with browser minimized or occluded).
   - **Engine B (`mode="uia"` or fallback on `<input type="file">`, `edge://`, `chrome://`)**: brief Win32 unocclusion only when UIA/OS dialog access is required, restoring exact caller `HWND` focus and taskbar topmost (`0x88`).
 
-## Architecture & Verified Benchmarks
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -70,14 +70,22 @@ flowchart LR
   Proxy -->|"OS dialogs / mode='uia'"| EngineB["Engine B: cua-driver (--no-overlay + Focus Restore + 0x88)"]
 ```
 
-Measured on Windows 11 (`bench/VERIFIED_DUAL_ENGINE_E2E.json` + live Edge qualification):
+## Speedup Benchmarks (Windows 11 Measured)
 
-| Check | Result |
-|---|---|
-| Schema diet (`tools/list`) | `64` tools, Top-6 eager = `8,678 B` (`run_browser_pipeline` first) |
-| Engine A (Minimized 8-step SPA benchmark) | `510 ms` inner / `514 ms` outer, `remainedMinimized: true`, `focusStolen: false` |
-| Engine A (Minimized live Edge temp tab search + close) | `977 ms` inner / `979 ms` outer, `focusStolen: false`, `0` leaked tabs |
-| Engine B (Occluded browser `mode="uia"` fallback) | `133 ms`–`1,406 ms` inner, `focusRestoredExact: true`, `trayExHex: "0x88"`, `overlayCount: 0` |
+Measured end-to-end on Windows 11 ([VERIFIED_DUAL_ENGINE_E2E.json](./bench/VERIFIED_DUAL_ENGINE_E2E.json), Engine B `fastExt`, and live Edge profile qualification):
+
+| Approach | Controlled SPA | Signed-In Personal Browser | Popups / Focus | Measured Speedup |
+|---|---|---|---|---|
+| **Built-in CDP Browser Agent** | `212.64 s` timeout (blocked by remote-debug prompt) | Inapplicable (no CDP port) | Blocked modal | Baseline fails |
+| **Multi-Turn Playwright / Raw UIA** | `105.94 s` (`42.01 s` page ops, 8 calls) | `194.03 s` blocked (`@click` + Win11 Lock) | Steals focus / stalled | Baseline (`1×`) |
+| **Multi-Turn UIA Subagent (`v2`)** | `249.11 s` outer (`12.31 s` inner) | `186.86 s` outer (`6.89 s` inner) | Multiple reads / unocclude | High LLM overhead |
+| **`cua-fast-win11` Engine B (1-Call `fastExt`)** | `20.21 s` outer / **`10.14 s`** stdio (`504 B` script) | `41.11 s` outer / **`3.09 s`** inner (`133 ms` read) | Brief unocclude -> exact `HWND` restore (`0x88`) | **`12.3×`** vs v2 (`5.4×` vs Playwright ops) |
+| **`cua-fast-win11` Engine A (Silent MV3, Minimized)** | **`0.51 s`** (`510 ms` inner / `514 ms` outer, 8 steps) | **`0.98 s`** Bing search / **`3.80 s`** SPA console | **0 popups, 0 focus steal** | **`20×`** vs UIA · **`49×`** vs v2 · **`82×–206×`** vs Playwright |
+
+Why this speedup holds inside **Google Antigravity**:
+- **1-call collapse**: Merges 8–12 LLM round-trips and per-call reviews into a single `run_browser_pipeline` RPC (`Top-6` eager schemas stay at `8,678 B`, keeping `64` tools available without bloating KV cache).
+- **Zero-screenshot DOM pipeline**: Engine A executes click, type, wait, read, and tab cleanup in browser background memory; Engine B activates only for OS file dialogs or `mode="uia"`.
+- **`>8.5 KB` spill hygiene**: Oversized UIA trees spill losslessly to disk for Antigravity's `0 ms` built-in `read_file` slicing.
 
 ## Verification & License
 
