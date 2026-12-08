@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "cua-fast-win11": {
+      "command": "node",
+      "args": [
+        "<PATH_TO_REPO>/src/mcp-spill-proxy.mjs"
+      ]
+    }
+  }
+}

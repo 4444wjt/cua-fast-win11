@@ -1,0 +1,28 @@
+{
+  "name": "cua-fast-win11",
+  "displayName": "Cua Fast Win11",
+  "version": "1.0.0",
+  "description": "Windows 11 dual-engine browser and UIA automation MCP bridging a silent MV3 browser extension with cua-driver --no-overlay, 1-call runPipeline, and >8.5 KB spill protection.",
+  "license": "MIT",
+  "keywords": [
+    "windows-11",
+    "cua-driver",
+    "ui-automation",
+    "mcp",
+    "browser-automation",
+    "fast-click"
+  ],
+  "suggestedPrompts": [
+    "Inspect the open Windows 11 browser tab and complete the multi-step workflow in one call",
+    "Read the main page content cleanly without taking full-screen screenshots",
+    "Hand off from a web file input to the native Windows 11 file picker dialog"
+  ],
+  "mcpServers": {
+    "cua-fast-win11": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/src/mcp-spill-proxy.mjs"
+      ]
+    }
+  }
+}

@@ -1,0 +1,6 @@
+node_modules/
+extension/bridge-config.json
+bridge-secret.json
+*.log
+*.tmp
+Thumbs.db

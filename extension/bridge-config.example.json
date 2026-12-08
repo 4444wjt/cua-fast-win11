@@ -1,0 +1,5 @@
+{
+  "host": "127.0.0.1",
+  "port": 17321,
+  "token": "REPLACE_WITH_64_HEX_TOKEN"
+}

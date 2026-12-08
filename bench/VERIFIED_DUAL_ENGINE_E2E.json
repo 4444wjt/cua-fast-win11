@@ -1,0 +1,72 @@
+{
+  "ok": true,
+  "targetOs": "Windows 11",
+  "portalHtml": "bench/spa-portal.html",
+  "portalUrl": "http://127.0.0.1:18924/",
+  "schemaDiet": {
+    "totalTools": 64,
+    "top6Names": [
+      "run_browser_pipeline",
+      "list_windows",
+      "get_window_state",
+      "verify_state",
+      "run_steps",
+      "run_script"
+    ],
+    "top6Bytes": 8678
+  },
+  "engineA_minimized": {
+    "ok": true,
+    "routeUsed": "extension-background",
+    "outerMs": 514,
+    "totalMs": 510,
+    "stepsCount": 8,
+    "remainedMinimized": true,
+    "focusStolen": false,
+    "trayTopMost": true,
+    "trayExHex": "0x88",
+    "overlayCount": 0,
+    "readSnippet": "cua-fast-win11 Benchmark Portal\n面向对象程序设计（Java）\n进入学堂\n← 返回课程工作台\n面向对象程序设计（Java）\n\n2026 秋季学期 · 计算机学院 · 3.5 学分 / 56 学时\n\n课程详情\n教"
+  },
+  "hybridBoundaryHandoff": {
+    "ok": true,
+    "triggeredOn": "input[type=file]",
+    "fallbackToUia": true,
+    "reason": "file_dialog_requires_uia",
+    "remainedMinimized": true
+  },
+  "engineB_uiaFallback": {
+    "ok": true,
+    "routeUsed": "uia-background-first",
+    "outerMs": 2597,
+    "totalMs": 1406,
+    "steps": [
+      {
+        "action": "open_url",
+        "els": 29,
+        "idx": 0,
+        "ms": 676
+      },
+      {
+        "action": "click",
+        "deliveryUsed": "background",
+        "els": 29,
+        "idx": 1,
+        "ms": 592
+      },
+      {
+        "action": "read_text",
+        "els": 29,
+        "idx": 2,
+        "ms": 0
+      }
+    ],
+    "focusRestoredExact": true,
+    "trayTopMost": true,
+    "trayExHex": "0x88",
+    "overlayCount": 0
+  },
+  "extensionMeta": {
+    "connectedExtensions": 1
+  }
+}

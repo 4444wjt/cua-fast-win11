@@ -1,0 +1,913 @@
+const ALARM_NAME = "cua-fast-bridge-keepalive";
+const RECONNECT_BACKOFF_MS = [300, 800, 2000];
+const PING_INTERVAL_MS = 15000;
+const WAIT_TEXT_BACKOFF_MS = [25, 50, 100, 180, 300, 450, 600];
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+let activeSocket = null;
+let pingTimer = null;
+let reconnectTimer = null;
+let reconnectAttempt = 0;
+let isConnecting = false;
+
+function isRestrictedUrlScheme(url) {
+  return /^(chrome|edge|devtools|chrome-extension|file):/i.test(String(url || "").trim());
+}
+
+function isInternalBrowserUrl(url) {
+  return /^(chrome|edge|devtools|chrome-extension|about):/i.test(String(url || "").trim());
+}
+
+function matchesPattern(text, pattern) {
+  if (!pattern) return true;
+  const value = String(text || "");
+  const raw = String(pattern);
+  const regexLiteral = /^\/(.+)\/([gimsuy]*)$/.exec(raw);
+  if (regexLiteral) {
+    try {
+      return new RegExp(regexLiteral[1], regexLiteral[2] || "i").test(value);
+    } catch {
+      return false;
+    }
+  }
+  if (value.toLowerCase().includes(raw.toLowerCase())) {
+    return true;
+  }
+  try {
+    return new RegExp(raw, "i").test(value);
+  } catch {
+    return false;
+  }
+}
+
+export async function loadBridgeConfig() {
+  const url = chrome.runtime.getURL("bridge-config.json");
+  const res = await fetch(url, { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch bridge-config.json: ${res.status}`);
+  }
+  const cfg = await res.json();
+  if (!cfg || !cfg.host || !cfg.port || !cfg.token) {
+    throw new Error("Invalid bridge-config.json payload");
+  }
+  return cfg;
+}
+
+function clearTimers() {
+  if (pingTimer !== null) {
+    clearInterval(pingTimer);
+    pingTimer = null;
+  }
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer !== null) return;
+  const idx = Math.min(reconnectAttempt, RECONNECT_BACKOFF_MS.length - 1);
+  const delay = RECONNECT_BACKOFF_MS[idx];
+  reconnectAttempt += 1;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectBridge(false);
+  }, delay);
+}
+
+function ensureKeepAliveAlarm() {
+  try {
+    chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
+  } catch {}
+}
+
+function sendSocketJson(ws, payload) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  ws.send(JSON.stringify(payload));
+  return true;
+}
+
+async function runInTab(tabId, func, args = []) {
+  const results = await chrome.scripting.executeScript({
+    target: { tabId },
+    func,
+    args,
+  });
+  return results?.[0]?.result;
+}
+
+async function waitForTabHttpReady(tabId, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() <= deadline) {
+    try {
+      const info = await chrome.tabs.get(tabId);
+      const url = info?.url || "";
+      if (/^https?:\/\//i.test(url) && !isInternalBrowserUrl(url) && info.status !== "loading") {
+        return info;
+      }
+    } catch {}
+    await sleep(40);
+  }
+  return await chrome.tabs.get(tabId);
+}
+
+async function resolveTargetTabId(req) {
+  if (Number.isInteger(req?.tabId)) {
+    try {
+      const existing = await chrome.tabs.get(req.tabId);
+      if (existing && Number.isInteger(existing.id)) {
+        return { tabId: existing.id, createdUrl: null };
+      }
+    } catch {}
+  }
+
+  const firstStep = Array.isArray(req?.steps) ? req.steps[0] : null;
+  const firstOpenUrl =
+    firstStep?.action === "open_url" &&
+    typeof firstStep.url === "string" &&
+    !isRestrictedUrlScheme(firstStep.url)
+      ? firstStep.url
+      : null;
+
+  const findMatchingTab = (allTabs) => {
+    if (req?.urlPattern || req?.windowTitle) {
+      const matched = allTabs.find((t) => {
+        const candidateUrl = !isInternalBrowserUrl(t.url) ? t.url : t.pendingUrl || "";
+        if (!candidateUrl || isInternalBrowserUrl(candidateUrl)) return false;
+        const urlOk = req.urlPattern ? matchesPattern(candidateUrl, req.urlPattern) : true;
+        const titleOk = req.windowTitle ? matchesPattern(t.title || "", req.windowTitle) : true;
+        return urlOk && titleOk;
+      });
+      if (matched && Number.isInteger(matched.id)) {
+        return matched;
+      }
+      return null;
+    }
+    return allTabs.find(
+      (t) => !isInternalBrowserUrl(t.url || t.pendingUrl || "") && /^https?:\/\//i.test(t.url || t.pendingUrl || ""),
+    ) || null;
+  };
+
+  let matched = findMatchingTab(await chrome.tabs.query({}));
+  if (!matched && !firstOpenUrl && (req?.urlPattern || req?.windowTitle)) {
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline && !matched) {
+      await sleep(60);
+      matched = findMatchingTab(await chrome.tabs.query({}));
+    }
+  }
+
+  if (matched && Number.isInteger(matched.id)) {
+    await waitForTabHttpReady(matched.id, 3000);
+    return { tabId: matched.id, createdUrl: null };
+  }
+
+  if (!firstOpenUrl) {
+    throw new Error("no_ready_web_tab");
+  }
+
+  const allTabs = await chrome.tabs.query({});
+  const reusable = allTabs.find(
+    (t) => Number.isInteger(t.id) && !/^(chrome-extension|devtools):/i.test(String(t.url || "")),
+  );
+  if (reusable) {
+    return {
+      tabId: reusable.id,
+      createdUrl: null,
+    };
+  }
+
+  const created = await chrome.tabs.create({
+    url: firstOpenUrl,
+    active: false,
+  });
+  return {
+    tabId: created.id,
+    createdUrl: firstOpenUrl,
+  };
+}
+
+function pageReadyCheck() {
+  return document.readyState !== "loading";
+}
+
+function pageClickStep(step) {
+  const norm = (v) => String(v || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const query = norm(step?.query ?? step?.text ?? step?.name ?? "");
+  if (!query) {
+    return { ok: false, reason: "missing_click_query" };
+  }
+
+  const INTERACTIVE_SELECTOR =
+    'a, button, input[type="button"], input[type="submit"], input[type="file"], [role="button"], [role="tab"], [role="listitem"], [role="menuitem"], [onclick], .course-card, .subtab, .tab-btn, label';
+  const TAB_SELECTOR = '[role="tab"], [aria-selected], .tab-btn, .subtab';
+  const WRAPPER_SELECTOR = '[role="listitem"], .nav-entry, .course-card';
+  const SPECIFIC_INTERACTIVE_SELECTOR =
+    'a, button, input[type="button"], input[type="submit"], input[type="file"], [role="button"], [role="tab"], [role="menuitem"], label';
+  const SKIP_ANCESTORS = new Set(["HTML", "BODY", "MAIN", "HEADER", "NAV"]);
+
+  const isFileInput = (el) =>
+    Boolean(el && el.tagName === "INPUT" && String(el.type || "").toLowerCase() === "file");
+
+  const pointsToFileInput = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (isFileInput(el)) return true;
+    if (el.tagName === "LABEL") {
+      if (isFileInput(el.control)) return true;
+      if (el.htmlFor) {
+        const forEl = document.getElementById(el.htmlFor);
+        if (isFileInput(forEl)) return true;
+      }
+      if (el.querySelector?.('input[type="file"]')) return true;
+    }
+    if (
+      el.matches?.('button, [role="button"], .upload-btn, .file-trigger, [role="listitem"], .nav-entry') &&
+      el.querySelector?.('input[type="file"]')
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (cs) {
+      if (cs.display === "none" || cs.visibility === "hidden") return false;
+      if (!isFileInput(el) && cs.opacity === "0") return false;
+    }
+    if (isFileInput(el)) return true;
+    if (typeof el.getBoundingClientRect === "function") {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+    }
+    return true;
+  };
+
+  const getMatchStrings = (el) => {
+    const out = [];
+    const push = (val) => {
+      const n = norm(val);
+      if (n) out.push(n);
+    };
+    push(el.getAttribute?.("aria-label"));
+    push(el.innerText);
+    push(el.textContent);
+    push(el.getAttribute?.("title"));
+    push(el.getAttribute?.("placeholder"));
+    if (el.tagName === "INPUT" && (el.type === "button" || el.type === "submit")) {
+      push(el.value);
+    }
+    push(el.id);
+    if (isFileInput(el) && el.labels) {
+      for (const lbl of el.labels) {
+        push(lbl.innerText || lbl.textContent);
+      }
+    }
+    const svg = el.querySelector?.("svg");
+    if (svg) {
+      push(svg.getAttribute?.("aria-label"));
+      const svgTitle = svg.querySelector?.("title");
+      if (svgTitle) push(svgTitle.textContent);
+    }
+    return out;
+  };
+
+  const classify = (el) => {
+    const strs = getMatchStrings(el);
+    let hasSubstr = false;
+    for (const s of strs) {
+      if (s === query) return "exact";
+      if (s.includes(query)) hasSubstr = true;
+    }
+    return hasSubstr ? "substr" : null;
+  };
+
+  const exactList = [];
+  const substrList = [];
+  const seenExact = new Set();
+  const seenSubstr = new Set();
+
+  const recordCandidate = (el, tier) => {
+    if (!el || !isVisible(el)) return;
+    if (SKIP_ANCESTORS.has(el.tagName)) return;
+    if (tier === "exact") {
+      if (!seenExact.has(el)) {
+        seenExact.add(el);
+        exactList.push(el);
+      }
+    } else if (tier === "substr") {
+      if (!seenSubstr.has(el)) {
+        seenSubstr.add(el);
+        substrList.push(el);
+      }
+    }
+  };
+
+  for (const el of document.querySelectorAll(INTERACTIVE_SELECTOR)) {
+    const tier = classify(el);
+    if (tier) recordCandidate(el, tier);
+  }
+
+  for (const leaf of document.querySelectorAll("span, div, p, svg, img, i, strong, b, em, h1, h2, h3, h4, li")) {
+    if (SKIP_ANCESTORS.has(leaf.tagName)) continue;
+    if (!isVisible(leaf)) continue;
+    const leafTier = classify(leaf);
+    if (!leafTier) continue;
+
+    let cur = leaf.matches?.(INTERACTIVE_SELECTOR) ? leaf : leaf.parentElement;
+    let interactiveAncestor = null;
+    while (cur && !SKIP_ANCESTORS.has(cur.tagName)) {
+      if (cur.matches?.(INTERACTIVE_SELECTOR)) {
+        interactiveAncestor = cur;
+        break;
+      }
+      cur = cur.parentElement;
+    }
+
+    if (interactiveAncestor) {
+      const ancestorTier = classify(interactiveAncestor);
+      const effectiveTier =
+        leafTier === "exact" || ancestorTier === "exact" ? "exact" : "substr";
+      recordCandidate(interactiveAncestor, effectiveTier);
+    }
+  }
+
+  let cands = exactList.length > 0 ? exactList : substrList;
+
+  if (cands.length > 1) {
+    cands = cands.filter((outer) => {
+      return !cands.some((inner) => {
+        if (inner === outer || !outer.contains?.(inner)) return false;
+        if (outer.matches?.(WRAPPER_SELECTOR)) return true;
+        return inner.matches?.(SPECIFIC_INTERACTIVE_SELECTOR) && !outer.matches?.(SPECIFIC_INTERACTIVE_SELECTOR);
+      });
+    });
+  }
+
+  if (cands.length > 1) {
+    const seenSplitLinks = new Map();
+    const collapsed = [];
+    for (const el of cands) {
+      const wrapper = el.closest?.('[role="listitem"], .nav-entry');
+      const href = el.tagName === "A" ? el.getAttribute?.("href") : null;
+      if (wrapper && href) {
+        const key = `${href}`;
+        const existingIdx = seenSplitLinks.get(key);
+        if (existingIdx !== undefined) {
+          const prevEl = collapsed[existingIdx];
+          if (prevEl.closest?.('[role="listitem"], .nav-entry') === wrapper) {
+            const prevHasText = norm(prevEl.innerText || prevEl.textContent).length > 0;
+            const curHasText = norm(el.innerText || el.textContent).length > 0;
+            if (!prevHasText && curHasText) {
+              collapsed[existingIdx] = el;
+            }
+            continue;
+          }
+        }
+        seenSplitLinks.set(key, collapsed.length);
+      }
+      collapsed.push(el);
+    }
+    cands = collapsed;
+  }
+
+  if (step?.preferTab && cands.length > 1) {
+    const tabCands = cands.filter((el) => el.matches?.(TAB_SELECTOR));
+    if (tabCands.length > 0) cands = tabCands;
+  }
+
+  if (cands.length === 0) {
+    return { ok: false, reason: "click_target_not_found", query: step?.query };
+  }
+
+  if (cands.length > 1 && !step?.allowMultiple) {
+    return {
+      ok: false,
+      reason: "ambiguous_click_target",
+      count: cands.length,
+    };
+  }
+
+  const index = Number.isInteger(step?.nth) && step.nth >= 0 ? Math.min(step.nth, cands.length - 1) : 0;
+  let target = cands[index];
+
+  if (
+    target.matches?.('[role="listitem"], .nav-entry') &&
+    !target.getAttribute?.("href") &&
+    !target.getAttribute?.("onclick")
+  ) {
+    const innerLinks = Array.from(
+      target.querySelectorAll('a[href], button, [role="button"], [role="tab"]'),
+    ).filter(isVisible);
+    if (innerLinks.length > 0) {
+      const matchingLink = innerLinks.find((lnk) => classify(lnk) !== null);
+      target = matchingLink || innerLinks.find((lnk) => lnk.tagName === "A" && lnk.getAttribute("href")) || innerLinks[0];
+    }
+  }
+
+  if (pointsToFileInput(target)) {
+    return {
+      ok: false,
+      fallbackToUia: true,
+      reason: "file_dialog_requires_uia",
+    };
+  }
+
+  const rect =
+    typeof target.getBoundingClientRect === "function"
+      ? target.getBoundingClientRect()
+      : { left: 0, top: 0, width: 10, height: 10 };
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  const mouseInit = {
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+    clientX: cx,
+    clientY: cy,
+    view: typeof window !== "undefined" ? window : undefined,
+  };
+
+  if (typeof PointerEvent === "function") {
+    target.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        ...mouseInit,
+        pointerId: 1,
+        pointerType: "mouse",
+        isPrimary: true,
+      }),
+    );
+  }
+  if (typeof MouseEvent === "function") {
+    target.dispatchEvent(new MouseEvent("mousedown", mouseInit));
+  }
+  if (typeof PointerEvent === "function") {
+    target.dispatchEvent(
+      new PointerEvent("pointerup", {
+        ...mouseInit,
+        pointerId: 1,
+        pointerType: "mouse",
+        isPrimary: true,
+      }),
+    );
+  }
+  if (typeof MouseEvent === "function") {
+    target.dispatchEvent(new MouseEvent("mouseup", mouseInit));
+  }
+  target.click();
+
+  return {
+    ok: true,
+    tagName: target.tagName,
+    text: norm(target.innerText || target.textContent || "").slice(0, 80),
+  };
+}
+
+function pageTypeStep(step) {
+  const norm = (v) => String(v || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const query = norm(step?.query ?? step?.target ?? step?.field ?? step?.placeholder ?? "");
+  const textVal = String(step?.text ?? "");
+
+  const INPUT_SELECTOR =
+    'input:not([type="hidden"]):not([type="file"]):not([type="button"]):not([type="submit"]), textarea, [contenteditable="true"]';
+
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0")) {
+      return false;
+    }
+    if (typeof el.getBoundingClientRect === "function") {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+    }
+    return true;
+  };
+
+  const getFieldLabels = (el) => {
+    const out = [];
+    const push = (val) => {
+      const n = norm(val);
+      if (n) out.push(n);
+    };
+    push(el.getAttribute?.("placeholder"));
+    push(el.getAttribute?.("aria-label"));
+    push(el.getAttribute?.("name"));
+    push(el.id);
+    if (el.labels) {
+      for (const lbl of el.labels) {
+        push(lbl.innerText || lbl.textContent);
+      }
+    }
+    if (el.id) {
+      const escapedId =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(el.id)
+          : el.id;
+      for (const lbl of document.querySelectorAll(`label[for="${escapedId}"]`)) {
+        push(lbl.innerText || lbl.textContent);
+      }
+    }
+    const parentLabel = el.closest?.("label");
+    if (parentLabel) {
+      push(parentLabel.innerText || parentLabel.textContent);
+    }
+    return out;
+  };
+
+  const candidates = Array.from(document.querySelectorAll(INPUT_SELECTOR)).filter(isVisible);
+  let target = null;
+
+  if (!query) {
+    if (candidates.length === 1 || step?.allowFirst) {
+      target = candidates[0] || null;
+    }
+  } else {
+    const exact = [];
+    const substr = [];
+    for (const el of candidates) {
+      const labels = getFieldLabels(el);
+      if (labels.some((l) => l === query)) {
+        exact.push(el);
+      } else if (labels.some((l) => l.includes(query))) {
+        substr.push(el);
+      }
+    }
+    const matched = exact.length > 0 ? exact : substr;
+    if (matched.length > 1 && !step?.allowMultiple) {
+      return { ok: false, reason: "ambiguous_type_target", count: matched.length };
+    }
+    target = matched[step?.nth || 0] || null;
+  }
+
+  if (!target) {
+    return { ok: false, reason: "type_target_not_found", query: step?.query };
+  }
+
+  target.focus?.({ preventScroll: true });
+
+  if (target.isContentEditable) {
+    target.textContent = textVal;
+  } else {
+    const proto =
+      target.tagName === "TEXTAREA"
+        ? window.HTMLTextAreaElement?.prototype
+        : window.HTMLInputElement?.prototype;
+    const descriptor = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+    if (descriptor && typeof descriptor.set === "function") {
+      descriptor.set.call(target, textVal);
+    } else {
+      target.value = textVal;
+    }
+  }
+
+  if (typeof InputEvent === "function") {
+    target.dispatchEvent(
+      new InputEvent("input", {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        data: textVal,
+        inputType: "insertText",
+      }),
+    );
+  } else {
+    target.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  target.dispatchEvent(new Event("change", { bubbles: true }));
+
+  return { ok: true, tagName: target.tagName };
+}
+
+function pageCheckTextStep(patternSource) {
+  const text = String(document.body?.innerText || "");
+  try {
+    return new RegExp(patternSource, "i").test(text);
+  } catch {
+    return text.toLowerCase().includes(String(patternSource || "").toLowerCase());
+  }
+}
+
+function pageReadTextStep(maxChars) {
+  const raw = String(document.body?.innerText || "");
+  const cleaned = raw
+    .replace(/\r\n/g, "\n")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return cleaned.slice(0, maxChars);
+}
+
+export async function executePipeline(req = {}) {
+  const pipelineStart = Date.now();
+  const steps = Array.isArray(req?.steps) ? req.steps : [];
+  const stepLogs = [];
+  const reads = {};
+  let completedSteps = 0;
+
+  let resolved;
+  try {
+    resolved = await resolveTargetTabId(req);
+  } catch (err) {
+    return {
+      ok: false,
+      fallbackToUia: true,
+      reason: err?.message || "tab_resolution_failed",
+      completedSteps: 0,
+      steps: stepLogs,
+      reads,
+      totalMs: Date.now() - pipelineStart,
+    };
+  }
+
+  let tabId = resolved.tabId;
+  let createdUrlForStep0 = resolved.createdUrl;
+
+  if (req?.activateTab === true && Number.isInteger(tabId)) {
+    try {
+      const updated = await chrome.tabs.update(tabId, { active: true });
+      if (updated?.windowId !== undefined) {
+        await chrome.windows.update(updated.windowId, { focused: true });
+      }
+    } catch {}
+  }
+
+  for (let idx = 0; idx < steps.length; idx++) {
+    completedSteps = idx;
+    const s = steps[idx] || {};
+    const action = s.action;
+    const startedAt = Date.now();
+
+    const failStep = (reason, extra = {}) => {
+      const ms = Date.now() - startedAt;
+      stepLogs.push({ idx, action, ms, ok: false, reason });
+      return {
+        ok: false,
+        ...(extra.fallbackToUia ? { fallbackToUia: true } : {}),
+        reason,
+        completedSteps,
+        steps: stepLogs,
+        reads,
+        totalMs: Date.now() - pipelineStart,
+      };
+    };
+
+    try {
+      if (action === "open_url") {
+        const url = String(s.url || "");
+        if (isRestrictedUrlScheme(url)) {
+          return failStep("restricted_url_scheme", { fallbackToUia: true });
+        }
+        if (!(idx === 0 && createdUrlForStep0 === url)) {
+          await chrome.tabs.update(tabId, { url });
+        }
+        createdUrlForStep0 = null;
+
+        const timeoutMs = Number.isInteger(s.timeoutMs) && s.timeoutMs > 0 ? s.timeoutMs : 8000;
+        const deadline = Date.now() + timeoutMs;
+        let ready = false;
+        while (Date.now() <= deadline) {
+          try {
+            const tabInfo = await chrome.tabs.get(tabId);
+            const curUrl = tabInfo?.url || "";
+            if (
+              /^https?:\/\//i.test(curUrl) &&
+              !isInternalBrowserUrl(curUrl) &&
+              tabInfo?.status === "complete"
+            ) {
+              const docReady = await runInTab(tabId, pageReadyCheck);
+              if (docReady === true) {
+                ready = true;
+                break;
+              }
+            }
+          } catch {}
+          await sleep(40);
+        }
+        if (!ready) {
+          return failStep("open_url_timeout");
+        }
+      } else if (action === "switch_tab") {
+        const q = String(s.query || "").trim().toLowerCase();
+        const allTabs = await chrome.tabs.query({});
+        const matchedTab = allTabs.find((t) => {
+          if (isInternalBrowserUrl(t.url)) return false;
+          return (
+            String(t.title || "").toLowerCase().includes(q) ||
+            String(t.url || "").toLowerCase().includes(q)
+          );
+        });
+
+        if (matchedTab && Number.isInteger(matchedTab.id)) {
+          if (matchedTab.id !== tabId) {
+            tabId = matchedTab.id;
+          }
+        } else {
+          const clickRes = await runInTab(tabId, pageClickStep, [{ ...s, preferTab: true }]);
+          if (!clickRes?.ok) {
+            return failStep(clickRes?.reason || "switch_tab_failed", {
+              fallbackToUia: Boolean(clickRes?.fallbackToUia),
+            });
+          }
+          await sleep(40);
+        }
+      } else if (action === "click") {
+        if (s.requiresNativeUia === true) {
+          return failStep("file_dialog_requires_uia", { fallbackToUia: true });
+        }
+        const clickRes = await runInTab(tabId, pageClickStep, [s]);
+        if (!clickRes?.ok) {
+          return failStep(clickRes?.reason || "click_failed", {
+            fallbackToUia: Boolean(clickRes?.fallbackToUia),
+          });
+        }
+        await sleep(40);
+      } else if (action === "type") {
+        const typeRes = await runInTab(tabId, pageTypeStep, [s]);
+        if (!typeRes?.ok) {
+          return failStep(typeRes?.reason || "type_failed");
+        }
+      } else if (action === "wait_text") {
+        const patternSource = String(s.pattern ?? s.query ?? "");
+        const timeoutMs = Number.isInteger(s.timeoutMs) && s.timeoutMs > 0 ? s.timeoutMs : 4000;
+        const deadline = Date.now() + timeoutMs;
+        let pollIdx = 0;
+        let matched = false;
+        while (Date.now() <= deadline) {
+          try {
+            const ok = await runInTab(tabId, pageCheckTextStep, [patternSource]);
+            if (ok === true) {
+              matched = true;
+              break;
+            }
+          } catch {}
+          const delay =
+            WAIT_TEXT_BACKOFF_MS[Math.min(pollIdx, WAIT_TEXT_BACKOFF_MS.length - 1)];
+          pollIdx += 1;
+          await sleep(delay);
+        }
+        if (!matched) {
+          return failStep("wait_text_timeout");
+        }
+      } else if (action === "read_text") {
+        const maxChars = Number.isInteger(s.maxChars) && s.maxChars > 0 ? s.maxChars : 1400;
+        const text = await runInTab(tabId, pageReadTextStep, [maxChars]);
+        const key = s.key || `read_${idx}`;
+        reads[key] = typeof text === "string" ? text : "";
+      } else if (action === "sleep") {
+        const ms = Number.isInteger(s.ms) && s.ms >= 0 ? s.ms : 150;
+        await sleep(ms);
+      } else if (action === "native_uia") {
+        return failStep("explicit_native_uia_step", { fallbackToUia: true });
+      } else {
+        return failStep(`unknown_step_action:${String(action)}`);
+      }
+
+      stepLogs.push({ idx, action, ms: Date.now() - startedAt, ok: true });
+      completedSteps = idx + 1;
+    } catch (err) {
+      return failStep(err?.message || "step_execution_error");
+    }
+  }
+
+  let finalTab = null;
+  try {
+    finalTab = await chrome.tabs.get(tabId);
+  } catch {}
+
+  return {
+    ok: true,
+    tabId,
+    windowId: finalTab?.windowId,
+    title: finalTab?.title || "",
+    url: finalTab?.url || "",
+    completedSteps,
+    steps: stepLogs,
+    reads,
+    totalMs: Date.now() - pipelineStart,
+  };
+}
+
+export async function handleBridgeMessage(msg, sendFn) {
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "pong") return;
+
+  if (msg.type === "list_tabs" && typeof msg.id === "string") {
+    try {
+      const rawTabs = await chrome.tabs.query({});
+      const tabs = rawTabs.map((t) => ({
+        id: t.id,
+        windowId: t.windowId,
+        index: t.index,
+        title: t.title || "",
+        url: t.url || "",
+        active: Boolean(t.active),
+        pinned: Boolean(t.pinned),
+        status: t.status || "",
+      }));
+      sendFn({ id: msg.id, type: "result", payload: { ok: true, tabs } });
+    } catch (err) {
+      sendFn({
+        id: msg.id,
+        type: "result",
+        payload: { ok: false, reason: err?.message || "list_tabs_failed", tabs: [] },
+      });
+    }
+    return;
+  }
+
+  if (msg.type === "exec_pipeline" && typeof msg.id === "string") {
+    const payload = await executePipeline(msg.payload || {});
+    sendFn({ id: msg.id, type: "result", payload });
+  }
+}
+
+async function connectBridge(forceReconnect = false) {
+  if (isConnecting) return;
+  if (
+    !forceReconnect &&
+    activeSocket &&
+    (activeSocket.readyState === WebSocket.OPEN || activeSocket.readyState === WebSocket.CONNECTING)
+  ) {
+    return;
+  }
+
+  if (forceReconnect && activeSocket) {
+    try {
+      activeSocket.close();
+    } catch {}
+    activeSocket = null;
+  }
+
+  isConnecting = true;
+  try {
+    const cfg = await loadBridgeConfig();
+    const wsUrl = `ws://${cfg.host}:${cfg.port}/ws?token=${encodeURIComponent(cfg.token)}`;
+    const ws = new WebSocket(wsUrl);
+    activeSocket = ws;
+
+    ws.onopen = () => {
+      reconnectAttempt = 0;
+      clearTimers();
+      sendSocketJson(ws, {
+        type: "hello",
+        extensionId: chrome.runtime?.id || "unknown",
+        userAgent: typeof navigator !== "undefined" ? navigator.userAgent : "",
+        version: chrome.runtime?.getManifest?.().version || "1.0.0",
+      });
+      pingTimer = setInterval(() => {
+        sendSocketJson(ws, { type: "ping", ts: Date.now() });
+      }, PING_INTERVAL_MS);
+    };
+
+    ws.onmessage = async (event) => {
+      let msg;
+      try {
+        msg = JSON.parse(String(event.data || ""));
+      } catch {
+        return;
+      }
+      await handleBridgeMessage(msg, (reply) => sendSocketJson(ws, reply));
+    };
+
+    ws.onclose = () => {
+      if (activeSocket === ws) {
+        activeSocket = null;
+      }
+      clearTimers();
+      scheduleReconnect();
+    };
+
+    ws.onerror = () => {
+      try {
+        ws.close();
+      } catch {}
+    };
+  } catch {
+    clearTimers();
+    scheduleReconnect();
+  } finally {
+    isConnecting = false;
+  }
+}
+
+if (typeof chrome !== "undefined" && chrome.runtime && chrome.alarms) {
+  chrome.runtime.onInstalled.addListener(() => {
+    ensureKeepAliveAlarm();
+    connectBridge(true);
+  });
+  chrome.runtime.onStartup.addListener(() => {
+    ensureKeepAliveAlarm();
+    connectBridge(true);
+  });
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm?.name === ALARM_NAME) {
+      connectBridge(false);
+    }
+  });
+
+  ensureKeepAliveAlarm();
+  connectBridge(false);
+}

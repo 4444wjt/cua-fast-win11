@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>cua-fast-win11 Benchmark Portal</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+      background: #f3f6fb;
+      color: #0f172a;
+      line-height: 1.5;
+    }
+    header {
+      height: 60px;
+      background: #0f172a;
+      color: #f8fafc;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 28px;
+      border-bottom: 1px solid #1e293b;
+    }
+    .brand {
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+      color: #f8fafc;
+      text-decoration: none;
+    }
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+    }
+    #navStatus {
+      font-size: 13px;
+      color: #94a3b8;
+    }
+    .nav-entry {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 10px;
+      border-radius: 8px;
+      background: #1e293b;
+      border: 1px solid #334155;
+    }
+    .nav-entry a {
+      color: #e2e8f0;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+    }
+    #entryIcon {
+      width: 28px;
+      height: 28px;
+      justify-content: center;
+      border-radius: 50%;
+      background: #2563eb;
+    }
+    #entryIcon:hover {
+      background: #1d4ed8;
+    }
+    #entryText {
+      font-size: 13px;
+      font-weight: 600;
+      padding: 2px 4px;
+    }
+    main {
+      max-width: 1080px;
+      margin: 28px auto;
+      padding: 0 20px;
+    }
+    .hero {
+      background: linear-gradient(125deg, #0f172a, #1d4ed8);
+      color: #ffffff;
+      border-radius: 12px;
+      padding: 34px;
+      margin-bottom: 22px;
+    }
+    .hero h1 {
+      font-size: 26px;
+      margin-bottom: 10px;
+      font-weight: 700;
+    }
+    .hero p {
+      opacity: 0.92;
+      font-size: 14px;
+    }
+    .panel {
+      background: #ffffff;
+      border-radius: 10px;
+      padding: 22px;
+      border: 1px solid #e2e8f0;
+      min-height: 140px;
+    }
+    .tabs {
+      display: flex;
+      gap: 18px;
+      border-bottom: 2px solid #cbd5e1;
+      margin-bottom: 16px;
+    }
+    .tab-btn {
+      background: transparent;
+      border: none;
+      padding: 10px 4px;
+      font-size: 15px;
+      cursor: pointer;
+      color: #64748b;
+      border-bottom: 3px solid transparent;
+      margin-bottom: -2px;
+      font-weight: 500;
+    }
+    .tab-btn[aria-selected="true"] {
+      color: #2563eb;
+      font-weight: 700;
+      border-bottom-color: #2563eb;
+    }
+    .card-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+    .search-box {
+      grid-column: 1 / -1;
+      width: 300px;
+      padding: 9px 12px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      font-size: 14px;
+      background: #ffffff;
+      color: #0f172a;
+    }
+    .course-card {
+      background: #ffffff;
+      border-radius: 10px;
+      padding: 18px;
+      cursor: pointer;
+      border: 1px solid #e2e8f0;
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.05);
+      transition: transform 0.12s ease, border-color 0.12s ease;
+    }
+    .course-card:hover,
+    .course-card:focus-visible {
+      transform: translateY(-2px);
+      border-color: #2563eb;
+      outline: none;
+    }
+    .course-card .title {
+      font-size: 15px;
+      font-weight: 700;
+      color: #0f172a;
+      margin-bottom: 8px;
+      display: block;
+    }
+    .course-card .meta {
+      font-size: 13px;
+      color: #475569;
+      display: block;
+      margin-top: 3px;
+    }
+    .subtabs {
+      display: flex;
+      gap: 12px;
+      margin: 16px 0;
+    }
+    .subtab {
+      border: 1px solid #cbd5e1;
+      padding: 8px 16px;
+      background: #e2e8f0;
+      color: #1e293b;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .subtab[aria-selected="true"] {
+      background: #2563eb;
+      border-color: #2563eb;
+      color: #ffffff;
+    }
+    .metric-row {
+      font-size: 15px;
+      margin-bottom: 10px;
+      color: #1e293b;
+    }
+    .upload-box {
+      margin-top: 16px;
+      padding: 14px;
+      border: 1px dashed #94a3b8;
+      border-radius: 8px;
+      background: #f8fafc;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+    }
+    .upload-box label {
+      font-weight: 600;
+      font-size: 14px;
+      color: #0f172a;
+    }
+    .upload-status {
+      font-size: 13px;
+      color: #475569;
+    }
+    .back-link {
+      display: inline-block;
+      margin-bottom: 12px;
+      color: #2563eb;
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .hidden {
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">cua-fast-win11 Benchmark Portal</div>
+    <nav class="nav-actions" aria-label="主导航">
+      <span id="navStatus">门户首页</span>
+      <div class="nav-entry" id="entryWrap" role="listitem" aria-label="进入学堂">
+        <a id="entryIcon" href="#/workspace" title="">
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2">
+            <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/>
+            <polyline points="10 17 15 12 10 7"/>
+            <line x1="15" y1="12" x2="3" y2="12"/>
+          </svg>
+        </a>
+        <a id="entryText" href="#/workspace">进入学堂</a>
+      </div>
+    </nav>
+  </header>
+
+  <main>
+    <section id="view-home">
+      <div class="hero">
+        <h1>cua-fast-win11 Benchmark Portal</h1>
+        <p>用于 Windows 11 双引擎浏览器与桌面 UIA 确定性压力测试。请点击右上角「进入学堂」进入课程工作台，验证纯图标兄弟链接配对、受控检索框相邻卡片消歧与原生文件选择器移交。</p>
+      </div>
+      <div class="panel">
+        <p><strong>测试矩阵说明：</strong>首页正文故意包含相同目标词干扰串，用于验证精确标签收口与纯图标锚点合并；工作台提供受控搜索与课程卡片邻接结构；详情页包含原生 <code>type=&quot;file&quot;</code> 上传控件。</p>
+      </div>
+    </section>
+
+    <section id="view-workspace" class="hidden">
+      <div class="tabs" role="tablist" aria-label="课程身份切换">
+        <button id="tab-teacher" class="tab-btn" role="tab" aria-selected="true" type="button">我教的课</button>
+        <button id="tab-student" class="tab-btn" role="tab" aria-selected="false" type="button">我听的课</button>
+      </div>
+      <div id="pane-teacher" class="panel" role="tabpanel" aria-label="我教的课">
+        <p>暂无讲授课程</p>
+      </div>
+      <div id="pane-student" class="hidden" role="tabpanel" aria-label="我听的课">
+        <div id="courseBoard" class="card-grid">
+          <input id="courseSearch" class="search-box" type="text" placeholder="搜索课程" aria-label="搜索课程" />
+        </div>
+      </div>
+    </section>
+
+    <section id="view-detail" class="hidden">
+      <a id="backToWorkspace" class="back-link" href="#/workspace">&larr; 返回课程工作台</a>
+      <div class="panel" style="margin-bottom: 14px;">
+        <h2 id="detailTitle"></h2>
+        <p id="detailMeta" style="margin-top: 6px; color: #475569;"></p>
+      </div>
+      <div class="subtabs" role="tablist" aria-label="课程详情导航">
+        <button id="subtab-detail" class="subtab" role="tab" aria-selected="true" type="button">课程详情</button>
+        <button id="subtab-log" class="subtab" role="tab" aria-selected="false" type="button">教学日志</button>
+      </div>
+      <div id="detailPanel" class="panel" role="tabpanel"></div>
+    </section>
+  </main>
+
+  <script>
+    const COURSES = [
+      {
+        id: "java-101",
+        title: "面向对象程序设计（Java）",
+        teacher: "张教授",
+        term: "2026 秋季学期 · 计算机学院",
+        credits: "3.5 学分 / 56 学时",
+        summary: "涵盖类与对象、封装继承、接口与多态、异常处理及集合框架设计。",
+        progress: "第 12 周 · 接口与多态"
+      },
+      {
+        id: "ds-201",
+        title: "数据结构与算法",
+        teacher: "李教授",
+        term: "2026 秋季学期 · 计算机学院",
+        credits: "4.0 学分 / 64 学时",
+        summary: "系统讲解线性表、树与图、平衡检索树及常见排序与动态规划算法。",
+        progress: "第 12 周 · 最短路径与最小生成树"
+      },
+      {
+        id: "os-301",
+        title: "操作系统原理",
+        teacher: "王教授",
+        term: "2026 秋季学期 · 计算机学院",
+        credits: "3.5 学分 / 56 学时",
+        summary: "围绕进程调度、同步互斥、虚拟内存管理及文件系统实现展开实验。",
+        progress: "第 12 周 · 页面置换与工作集模型"
+      },
+      {
+        id: "net-204",
+        title: "计算机网络",
+        teacher: "陈教授",
+        term: "2026 秋季学期 · 信息工程学院",
+        credits: "3.0 学分 / 48 学时",
+        summary: "剖析分组交换、TCP 拥塞控制、路由协议及应用层传输安全机制。",
+        progress: "第 12 周 · 拥塞控制与流量调节"
+      },
+      {
+        id: "db-205",
+        title: "数据库系统概论",
+        teacher: "赵教授",
+        term: "2026 秋季学期 · 软件工程学院",
+        credits: "3.0 学分 / 48 学时",
+        summary: "覆盖关系代数、SQL 查询优化、事务并发控制与 B+ 树索引结构。",
+        progress: "第 12 周 · 多版本并发控制"
+      },
+      {
+        id: "ai-302",
+        title: "机器学习基础",
+        teacher: "周教授",
+        term: "2026 秋季学期 · 智能科学系",
+        credits: "3.0 学分 / 48 学时",
+        summary: "聚焦监督学习、泛化界分析、核方法、集成学习与模型评估方法。",
+        progress: "第 12 周 · 梯度提升与特征选择"
+      }
+    ];
+
+    let activeCourse = COURSES[0];
+    let activeWorkspaceTab = "teacher";
+    let activeSubtab = "detail";
+
+    function sendTrace(step, detail) {
+      if (!location.protocol.startsWith("http")) return;
+      const params = new URLSearchParams(location.search);
+      const run = params.get("run") || "local";
+      fetch("/api/trace", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        keepalive: true,
+        body: JSON.stringify({ run, step, detail: detail || "", clientTsMs: Date.now() })
+      }).catch(function () {});
+    }
+
+    function showOnly(sectionId) {
+      for (const id of ["view-home", "view-workspace", "view-detail"]) {
+        document.getElementById(id).classList.toggle("hidden", id !== sectionId);
+      }
+    }
+
+    function setWorkspaceTab(tabName) {
+      activeWorkspaceTab = tabName === "student" ? "student" : "teacher";
+      const isTeacher = activeWorkspaceTab === "teacher";
+      document.getElementById("tab-teacher").setAttribute("aria-selected", String(isTeacher));
+      document.getElementById("tab-student").setAttribute("aria-selected", String(!isTeacher));
+      document.getElementById("pane-teacher").classList.toggle("hidden", !isTeacher);
+      document.getElementById("pane-student").classList.toggle("hidden", isTeacher);
+      if (!isTeacher) {
+        renderCourses(document.getElementById("courseSearch").value);
+      }
+      sendTrace("workspace_tab", activeWorkspaceTab);
+    }
+
+    function renderCourses(filterText) {
+      const board = document.getElementById("courseBoard");
+      const existingCards = board.querySelectorAll(".course-card");
+      for (const card of existingCards) {
+        card.remove();
+      }
+
+      const q = (filterText || "").trim().toLowerCase();
+      const filtered = COURSES.filter(function (c) {
+        return !q || c.title.toLowerCase().includes(q) || c.teacher.toLowerCase().includes(q);
+      });
+
+      for (const course of filtered) {
+        const card = document.createElement("div");
+        card.className = "course-card";
+        card.setAttribute("role", "listitem");
+        card.setAttribute("tabindex", "0");
+        card.setAttribute("data-course-id", course.id);
+
+        const titleSpan = document.createElement("span");
+        titleSpan.className = "title";
+        titleSpan.textContent = course.title;
+
+        const teacherSpan = document.createElement("span");
+        teacherSpan.className = "meta";
+        teacherSpan.textContent = "主讲教师：" + course.teacher;
+
+        const termSpan = document.createElement("span");
+        termSpan.className = "meta";
+        termSpan.textContent = course.term;
+
+        card.appendChild(titleSpan);
+        card.appendChild(teacherSpan);
+        card.appendChild(termSpan);
+
+        card.addEventListener("click", function () {
+          navigateToHash("#/course/" + course.id);
+        });
+        card.addEventListener("keydown", function (ev) {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            navigateToHash("#/course/" + course.id);
+          }
+        });
+        board.appendChild(card);
+      }
+    }
+
+    function renderDetailSubtab(tabName) {
+      activeSubtab = tabName === "log" ? "log" : "detail";
+      const isDetail = activeSubtab === "detail";
+      document.getElementById("subtab-detail").setAttribute("aria-selected", String(isDetail));
+      document.getElementById("subtab-log").setAttribute("aria-selected", String(!isDetail));
+
+      const panel = document.getElementById("detailPanel");
+      if (isDetail) {
+        panel.innerHTML = "";
+        const rows = [
+          "课程名称：" + activeCourse.title,
+          "主讲教师：" + activeCourse.teacher,
+          "学分学时：" + activeCourse.credits,
+          "课程简介：" + activeCourse.summary
+        ];
+        for (const text of rows) {
+          const row = document.createElement("div");
+          row.className = "metric-row";
+          row.textContent = text;
+          panel.appendChild(row);
+        }
+        sendTrace("subtab_detail", activeCourse.id);
+        return;
+      }
+
+      panel.innerHTML = "";
+      const teacherRow = document.createElement("div");
+      teacherRow.className = "metric-row";
+      teacherRow.textContent = "主讲教师：" + activeCourse.teacher;
+
+      const progressRow = document.createElement("div");
+      progressRow.className = "metric-row";
+      progressRow.textContent = "最新进度：" + activeCourse.progress;
+
+      const uploadBox = document.createElement("div");
+      uploadBox.className = "upload-box";
+
+      const label = document.createElement("label");
+      label.setAttribute("for", "homeworkFile");
+      label.textContent = "实验报告附件";
+
+      const fileInput = document.createElement("input");
+      fileInput.id = "homeworkFile";
+      fileInput.type = "file";
+      fileInput.setAttribute("aria-label", "上传实验报告");
+
+      const status = document.createElement("span");
+      status.id = "homeworkFileStatus";
+      status.className = "upload-status";
+      status.textContent = "未选择文件";
+
+      fileInput.addEventListener("change", function () {
+        const picked = fileInput.files && fileInput.files.length > 0 ? fileInput.files[0].name : "";
+        status.textContent = picked ? "已选择：" + picked : "未选择文件";
+        sendTrace("file_selected", picked);
+      });
+
+      uploadBox.appendChild(label);
+      uploadBox.appendChild(fileInput);
+      uploadBox.appendChild(status);
+      panel.appendChild(teacherRow);
+      panel.appendChild(progressRow);
+      panel.appendChild(uploadBox);
+      sendTrace("subtab_log", activeCourse.id);
+    }
+
+    function openCourseDetail(courseId) {
+      const found = COURSES.find(function (c) { return c.id === courseId; }) || COURSES[0];
+      activeCourse = found;
+      document.getElementById("navStatus").textContent = found.title;
+      document.getElementById("detailTitle").textContent = found.title;
+      document.getElementById("detailMeta").textContent = found.term + " · " + found.credits;
+      showOnly("view-detail");
+      renderDetailSubtab("detail");
+      sendTrace("open_course", found.id);
+    }
+
+    function applyHashRoute() {
+      const hash = location.hash || "#/";
+      if (hash === "#/workspace") {
+        document.getElementById("navStatus").textContent = "课程工作台";
+        showOnly("view-workspace");
+        setWorkspaceTab(activeWorkspaceTab);
+        sendTrace("enter_workspace", "route");
+        return;
+      }
+      if (hash.startsWith("#/course/")) {
+        const courseId = decodeURIComponent(hash.slice("#/course/".length).split("/")[0] || "java-101");
+        openCourseDetail(courseId);
+        return;
+      }
+      document.getElementById("navStatus").textContent = "门户首页";
+      showOnly("view-home");
+      sendTrace("home", "route");
+    }
+
+    function navigateToHash(targetHash) {
+      if (location.hash === targetHash) {
+        applyHashRoute();
+      } else {
+        location.hash = targetHash;
+      }
+    }
+
+    document.getElementById("entryIcon").addEventListener("click", function (ev) {
+      ev.preventDefault();
+      sendTrace("click_entry", "icon");
+      navigateToHash("#/workspace");
+    });
+
+    document.getElementById("entryText").addEventListener("click", function (ev) {
+      ev.preventDefault();
+      sendTrace("click_entry", "text");
+      navigateToHash("#/workspace");
+    });
+
+    document.getElementById("tab-teacher").addEventListener("click", function () {
+      setWorkspaceTab("teacher");
+    });
+
+    document.getElementById("tab-student").addEventListener("click", function () {
+      setWorkspaceTab("student");
+    });
+
+    document.getElementById("courseSearch").addEventListener("input", function (ev) {
+      renderCourses(ev.target.value);
+      sendTrace("search_course", ev.target.value);
+    });
+
+    document.getElementById("subtab-detail").addEventListener("click", function () {
+      renderDetailSubtab("detail");
+    });
+
+    document.getElementById("subtab-log").addEventListener("click", function () {
+      renderDetailSubtab("log");
+    });
+
+    document.getElementById("backToWorkspace").addEventListener("click", function (ev) {
+      ev.preventDefault();
+      navigateToHash("#/workspace");
+    });
+
+    window.addEventListener("hashchange", applyHashRoute);
+    window.addEventListener("DOMContentLoaded", function () {
+      renderCourses("");
+      applyHashRoute();
+    });
+  </script>
+</body>
+</html>
