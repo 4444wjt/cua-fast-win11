@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureBridgeHub } from "../src/bg-bridge-hub.mjs";
 import { loadOrCreateBridgeSecret } from "../src/contracts.mjs";
-import { executePipeline } from "../extension/background.js";
+import { executePipeline, handleBridgeMessage } from "../extension/background.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -587,6 +587,7 @@ async function runTests() {
 async function testBackgroundPipelineDirect() {
   const tabUpdateCalls = [];
   const tabCreateCalls = [];
+  const tabRemoveCalls = [];
   const windowUpdateCalls = [];
   const clickedTargets = [];
 
@@ -641,6 +642,9 @@ async function testBackgroundPipelineDirect() {
       },
       focus() {
         this.focused = true;
+        if (globalThis.document) {
+          globalThis.document.activeElement = this;
+        }
       },
       matches(selector) {
         const parts = selector.split(",").map((s) => s.trim());
@@ -782,6 +786,24 @@ async function testBackgroundPipelineDirect() {
     htmlFor: "hidden-file-input",
     control: fileInput,
   });
+  const dupLinkExport = makeEl({
+    tagName: "a",
+    id: "dup-export-link",
+    text: "Export",
+    href: "/export",
+  });
+  const dupBtnExport = makeEl({
+    tagName: "button",
+    id: "dup-export-btn",
+    text: "Export",
+  });
+  dupBtnExport.role = "button";
+  searchInput.form = {
+    submitted: 0,
+    requestSubmit() {
+      this.submitted += 1;
+    },
+  };
 
   const allElements = [
     proseLink,
@@ -796,6 +818,8 @@ async function testBackgroundPipelineDirect() {
     inPageTab,
     fileInput,
     uploadLabel,
+    dupLinkExport,
+    dupBtnExport,
   ];
 
   globalThis.window = {
@@ -803,7 +827,13 @@ async function testBackgroundPipelineDirect() {
   };
   globalThis.document = {
     readyState: "complete",
-    body: { innerText: "Portal Ready\nSubmit\nCourses" },
+    activeElement: null,
+    body: {
+      innerText: "Portal Ready\nSubmit\nCourses",
+      dispatchEvent() {
+        return true;
+      },
+    },
     getElementById: (id) => allElements.find((e) => e.id === id) || null,
     querySelectorAll: (sel) => {
       const parts = sel.split(",").map((s) => s.trim());
@@ -832,6 +862,9 @@ async function testBackgroundPipelineDirect() {
       async create(props) {
         tabCreateCalls.push(props);
         return { id: 88, windowId: 1, ...props };
+      },
+      async remove(id) {
+        tabRemoveCalls.push(id);
       },
     },
     windows: {
@@ -901,6 +934,48 @@ async function testBackgroundPipelineDirect() {
     assert.equal(nativeUiaRes.ok, false);
     assert.equal(nativeUiaRes.fallbackToUia, true);
     assert.equal(nativeUiaRes.reason, "explicit_native_uia_step");
+
+    // Test ambiguous_click_target returns candidates diagnostics + rolePrefer disambiguates + newTab/pressEnter/press_key/close_tab
+    const ambigRes = await executePipeline({
+      steps: [{ action: "click", query: "Export" }],
+    });
+    assert.equal(ambigRes.ok, false);
+    assert.match(ambigRes.reason, /ambiguous_click_target/);
+    assert.ok(Array.isArray(ambigRes.candidates) && ambigRes.candidates.length >= 2);
+
+    searchInput.dispatchedEvents.length = 0;
+    const prevClicks = clickedTargets.length;
+    const enhancedRes = await executePipeline({
+      steps: [
+        { action: "open_url", url: "https://example.local/new-bg", newTab: true },
+        { action: "type", query: "Search modules", text: "Enter Query", pressEnter: true },
+        { action: "click", query: "Export", rolePrefer: "Button" },
+        { action: "press_key", key: "Enter" },
+        { action: "close_tab" },
+      ],
+    });
+    assert.equal(enhancedRes.ok, true, `enhancedRes failed: ${JSON.stringify(enhancedRes)}`);
+    assert.equal(enhancedRes.completedSteps, 5);
+    assert.equal(tabCreateCalls.at(-1)?.url, "https://example.local/new-bg");
+    assert.equal(tabCreateCalls.at(-1)?.active, false);
+    assert.ok(searchInput.dispatchedEvents.includes("keydown"));
+    assert.ok(searchInput.dispatchedEvents.includes("keyup"));
+    assert.ok(searchInput.form.submitted >= 1);
+    assert.equal(clickedTargets[prevClicks], "dup-export-btn");
+    assert.deepEqual(tabRemoveCalls, [88]);
+
+    let runtimeReloadCount = 0;
+    globalThis.chrome.runtime = {
+      ...(globalThis.chrome.runtime || {}),
+      reload: () => {
+        runtimeReloadCount += 1;
+      },
+    };
+    const wsReplies = [];
+    await handleBridgeMessage({ id: "rel-1", type: "reload_extension" }, (reply) => wsReplies.push(reply));
+    assert.deepEqual(wsReplies, [{ id: "rel-1", type: "result", payload: { ok: true, reloading: true } }]);
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(runtimeReloadCount, 1);
   } finally {
     delete globalThis.chrome;
     delete globalThis.document;

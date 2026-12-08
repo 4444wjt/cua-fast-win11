@@ -13,9 +13,11 @@ export const STEP_ACTIONS = Object.freeze([
   "switch_tab",
   "click",
   "type",
+  "press_key",
   "wait_text",
   "read_text",
   "sleep",
+  "close_tab",
   "native_uia",
 ]);
 

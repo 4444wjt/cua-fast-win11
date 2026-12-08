@@ -88,13 +88,90 @@ function sendSocketJson(ws, payload) {
   return true;
 }
 
-async function runInTab(tabId, func, args = []) {
-  const results = await chrome.scripting.executeScript({
-    target: { tabId },
-    func,
-    args,
+function withTimeout(promise, ms, reason = "extension_api_timeout") {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(reason)), ms);
   });
-  return results?.[0]?.result;
+  return Promise.race([Promise.resolve(promise), timeout]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
+async function runInTab(tabId, func, args = [], timeoutMs = 2500) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const results = await withTimeout(
+        chrome.scripting.executeScript({
+          target: { tabId },
+          func,
+          args,
+        }),
+        timeoutMs,
+        "execute_script_timeout",
+      );
+      return results?.[0]?.result;
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err?.message || err || "");
+      if (
+        attempt < 2 &&
+        /Frame with ID 0 was removed|frame was removed|No frame with id|Cannot access contents/i.test(msg)
+      ) {
+        await sleep(200);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
+async function wakeTabIfNeeded(tabId, timeoutMs = 6000) {
+  let info = await withTimeout(chrome.tabs.get(tabId), 2000, "tabs_get_timeout");
+  const url = info?.url || info?.pendingUrl || "";
+  if (isInternalBrowserUrl(url)) return info;
+
+  let needsWake = Boolean(info?.discarded);
+  if (!needsWake && /^https?:\/\//i.test(url)) {
+    try {
+      const alive = await runInTab(tabId, () => true, [], 800);
+      if (alive !== true) needsWake = true;
+    } catch (err) {
+      if (String(err?.message || "").includes("execute_script_timeout")) {
+        needsWake = true;
+      }
+    }
+  }
+
+  if (!needsWake) {
+    return info;
+  }
+
+  await withTimeout(chrome.tabs.reload(tabId), 3000, "tabs_reload_timeout");
+  const reloadStartedAt = Date.now();
+  await sleep(250);
+  const deadline = reloadStartedAt + timeoutMs;
+  while (Date.now() <= deadline) {
+    try {
+      info = await withTimeout(chrome.tabs.get(tabId), 1500, "tabs_get_timeout");
+      const curUrl = info?.url || "";
+      if (
+        /^https?:\/\//i.test(curUrl) &&
+        !isInternalBrowserUrl(curUrl) &&
+        (info?.status === "complete" || Date.now() - reloadStartedAt >= 1500)
+      ) {
+        const ready = await runInTab(tabId, pageReadyCheck, [], 1200);
+        if (ready === true) {
+          await sleep(120);
+          return info;
+        }
+      }
+    } catch {}
+    await sleep(60);
+  }
+  return await withTimeout(chrome.tabs.get(tabId), 1500, "tabs_get_timeout");
 }
 
 async function waitForTabHttpReady(tabId, timeoutMs = 4000) {
@@ -115,8 +192,9 @@ async function waitForTabHttpReady(tabId, timeoutMs = 4000) {
 async function resolveTargetTabId(req) {
   if (Number.isInteger(req?.tabId)) {
     try {
-      const existing = await chrome.tabs.get(req.tabId);
+      const existing = await withTimeout(chrome.tabs.get(req.tabId), 2000, "tabs_get_timeout");
       if (existing && Number.isInteger(existing.id)) {
+        await wakeTabIfNeeded(existing.id);
         return { tabId: existing.id, createdUrl: null };
       }
     } catch {}
@@ -129,6 +207,24 @@ async function resolveTargetTabId(req) {
     !isRestrictedUrlScheme(firstStep.url)
       ? firstStep.url
       : null;
+
+  if (firstStep?.action === "close_tab" && firstStep?.urlPattern) {
+    return {
+      tabId: null,
+      createdUrl: null,
+    };
+  }
+
+  if (firstOpenUrl && firstStep?.newTab === true) {
+    const created = await chrome.tabs.create({
+      url: firstOpenUrl,
+      active: false,
+    });
+    return {
+      tabId: created.id,
+      createdUrl: firstOpenUrl,
+    };
+  }
 
   const findMatchingTab = (allTabs) => {
     if (req?.urlPattern || req?.windowTitle) {
@@ -159,6 +255,7 @@ async function resolveTargetTabId(req) {
   }
 
   if (matched && Number.isInteger(matched.id)) {
+    await wakeTabIfNeeded(matched.id);
     await waitForTabHttpReady(matched.id, 3000);
     return { tabId: matched.id, createdUrl: null };
   }
@@ -189,7 +286,7 @@ async function resolveTargetTabId(req) {
 }
 
 function pageReadyCheck() {
-  return document.readyState !== "loading";
+  return document.readyState !== "loading" && Boolean(document.body);
 }
 
 function pageClickStep(step) {
@@ -378,6 +475,23 @@ function pageClickStep(step) {
     if (tabCands.length > 0) cands = tabCands;
   }
 
+  const ROLE_PREFER_SELECTORS = {
+    Hyperlink: 'a, [role="link"]',
+    Button: 'button, input[type="button"], input[type="submit"], [role="button"]',
+    TabItem: '[role="tab"], [aria-selected], .tab-btn, .subtab',
+    ListItem: '[role="listitem"], li, .course-card',
+    MenuItem: '[role="menuitem"]',
+  };
+  if (step?.rolePrefer && cands.length > 1) {
+    const roleSel = ROLE_PREFER_SELECTORS[step.rolePrefer];
+    if (roleSel) {
+      const roleCands = cands.filter(
+        (el) => el.matches?.(roleSel) || Boolean(el.querySelector?.(roleSel)),
+      );
+      if (roleCands.length > 0) cands = roleCands;
+    }
+  }
+
   if (cands.length === 0) {
     return { ok: false, reason: "click_target_not_found", query: step?.query };
   }
@@ -387,6 +501,12 @@ function pageClickStep(step) {
       ok: false,
       reason: "ambiguous_click_target",
       count: cands.length,
+      candidates: cands.slice(0, 8).map((el) => ({
+        tag: el.tagName || null,
+        role: el.getAttribute?.("role") || null,
+        text: norm(el.innerText || el.textContent || el.getAttribute?.("aria-label") || "").slice(0, 60),
+        href: el.getAttribute?.("href") || null,
+      })),
     };
   }
 
@@ -578,7 +698,67 @@ function pageTypeStep(step) {
   }
   target.dispatchEvent(new Event("change", { bubbles: true }));
 
+  if (step?.pressEnter === true) {
+    const keyInit = {
+      key: "Enter",
+      code: "Enter",
+      keyCode: 13,
+      which: 13,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+    };
+    let notCanceled = true;
+    if (typeof KeyboardEvent === "function") {
+      notCanceled = target.dispatchEvent(new KeyboardEvent("keydown", keyInit));
+      target.dispatchEvent(new KeyboardEvent("keypress", keyInit));
+      target.dispatchEvent(new KeyboardEvent("keyup", keyInit));
+    } else {
+      target.dispatchEvent({ type: "keydown", ...keyInit });
+      target.dispatchEvent({ type: "keypress", ...keyInit });
+      target.dispatchEvent({ type: "keyup", ...keyInit });
+    }
+    if (notCanceled && target.form) {
+      if (typeof target.form.requestSubmit === "function") target.form.requestSubmit();
+      else if (typeof target.form.submit === "function") target.form.submit();
+    }
+  }
+
   return { ok: true, tagName: target.tagName };
+}
+
+function pagePressKeyStep(step) {
+  const rawKey = String(step?.key || "Enter");
+  const isEnter = rawKey === "Enter" || rawKey.toLowerCase() === "return";
+  const key = isEnter ? "Enter" : rawKey;
+  const code = isEnter ? "Enter" : rawKey.length === 1 ? `Key${rawKey.toUpperCase()}` : rawKey;
+  const keyCode = isEnter ? 13 : rawKey.length === 1 ? rawKey.toUpperCase().charCodeAt(0) : 0;
+  const active = document.activeElement && document.activeElement !== document.body ? document.activeElement : document.body;
+  if (!active) return { ok: false, reason: "no_active_element" };
+  const keyInit = {
+    key,
+    code,
+    keyCode,
+    which: keyCode,
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+  };
+  let notCanceled = true;
+  if (typeof KeyboardEvent === "function") {
+    notCanceled = active.dispatchEvent(new KeyboardEvent("keydown", keyInit));
+    active.dispatchEvent(new KeyboardEvent("keypress", keyInit));
+    active.dispatchEvent(new KeyboardEvent("keyup", keyInit));
+  } else {
+    active.dispatchEvent({ type: "keydown", ...keyInit });
+    active.dispatchEvent({ type: "keypress", ...keyInit });
+    active.dispatchEvent({ type: "keyup", ...keyInit });
+  }
+  if (isEnter && notCanceled && active.form) {
+    if (typeof active.form.requestSubmit === "function") active.form.requestSubmit();
+    else if (typeof active.form.submit === "function") active.form.submit();
+  }
+  return { ok: true, key };
 }
 
 function pageCheckTextStep(patternSource) {
@@ -624,6 +804,11 @@ export async function executePipeline(req = {}) {
 
   let tabId = resolved.tabId;
   let createdUrlForStep0 = resolved.createdUrl;
+  const ephemeralTabIds = new Set();
+  if (createdUrlForStep0 && Number.isInteger(tabId)) {
+    ephemeralTabIds.add(tabId);
+  }
+  const hasCloseTabStep = steps.some((st) => st && st.action === "close_tab" && !st.urlPattern);
 
   if (req?.activateTab === true && Number.isInteger(tabId)) {
     try {
@@ -640,12 +825,18 @@ export async function executePipeline(req = {}) {
     const action = s.action;
     const startedAt = Date.now();
 
-    const failStep = (reason, extra = {}) => {
+    const failStep = async (reason, extra = {}) => {
       const ms = Date.now() - startedAt;
       stepLogs.push({ idx, action, ms, ok: false, reason });
+      if (hasCloseTabStep && ephemeralTabIds.size > 0) {
+        try {
+          await chrome.tabs.remove(Array.from(ephemeralTabIds));
+        } catch {}
+      }
       return {
         ok: false,
         ...(extra.fallbackToUia ? { fallbackToUia: true } : {}),
+        ...(extra.candidates ? { candidates: extra.candidates } : {}),
         reason,
         completedSteps,
         steps: stepLogs,
@@ -658,9 +849,22 @@ export async function executePipeline(req = {}) {
       if (action === "open_url") {
         const url = String(s.url || "");
         if (isRestrictedUrlScheme(url)) {
-          return failStep("restricted_url_scheme", { fallbackToUia: true });
+          return await failStep("restricted_url_scheme", { fallbackToUia: true });
         }
-        if (!(idx === 0 && createdUrlForStep0 === url)) {
+        const isNewTabNav = Boolean(s.newTab === true || (idx === 0 && createdUrlForStep0 === url));
+        let beforeUrl = "";
+        if (!isNewTabNav && Number.isInteger(tabId)) {
+          try {
+            beforeUrl = (await chrome.tabs.get(tabId))?.url || "";
+          } catch {}
+        }
+        if (s.newTab === true && !(idx === 0 && createdUrlForStep0 === url)) {
+          const newBgTab = await chrome.tabs.create({ url, active: false });
+          tabId = newBgTab.id;
+          if (Number.isInteger(tabId)) {
+            ephemeralTabIds.add(tabId);
+          }
+        } else if (!(idx === 0 && createdUrlForStep0 === url)) {
           await chrome.tabs.update(tabId, { url });
         }
         createdUrlForStep0 = null;
@@ -672,10 +876,13 @@ export async function executePipeline(req = {}) {
           try {
             const tabInfo = await chrome.tabs.get(tabId);
             const curUrl = tabInfo?.url || "";
+            const navElapsed = Date.now() - startedAt;
+            const allowInteractiveProbe =
+              navElapsed >= 450 && (isNewTabNav || curUrl !== beforeUrl || navElapsed >= 1200);
             if (
               /^https?:\/\//i.test(curUrl) &&
               !isInternalBrowserUrl(curUrl) &&
-              tabInfo?.status === "complete"
+              (tabInfo?.status === "complete" || allowInteractiveProbe)
             ) {
               const docReady = await runInTab(tabId, pageReadyCheck);
               if (docReady === true) {
@@ -687,7 +894,7 @@ export async function executePipeline(req = {}) {
           await sleep(40);
         }
         if (!ready) {
-          return failStep("open_url_timeout");
+          return await failStep("open_url_timeout");
         }
       } else if (action === "switch_tab") {
         const q = String(s.query || "").trim().toLowerCase();
@@ -707,7 +914,7 @@ export async function executePipeline(req = {}) {
         } else {
           const clickRes = await runInTab(tabId, pageClickStep, [{ ...s, preferTab: true }]);
           if (!clickRes?.ok) {
-            return failStep(clickRes?.reason || "switch_tab_failed", {
+            return await failStep(clickRes?.reason || "switch_tab_failed", {
               fallbackToUia: Boolean(clickRes?.fallbackToUia),
             });
           }
@@ -715,20 +922,28 @@ export async function executePipeline(req = {}) {
         }
       } else if (action === "click") {
         if (s.requiresNativeUia === true) {
-          return failStep("file_dialog_requires_uia", { fallbackToUia: true });
+          return await failStep("file_dialog_requires_uia", { fallbackToUia: true });
         }
         const clickRes = await runInTab(tabId, pageClickStep, [s]);
         if (!clickRes?.ok) {
-          return failStep(clickRes?.reason || "click_failed", {
+          return await failStep(clickRes?.reason || "click_failed", {
             fallbackToUia: Boolean(clickRes?.fallbackToUia),
+            ...(clickRes?.candidates ? { candidates: clickRes.candidates } : {}),
           });
         }
         await sleep(40);
       } else if (action === "type") {
         const typeRes = await runInTab(tabId, pageTypeStep, [s]);
         if (!typeRes?.ok) {
-          return failStep(typeRes?.reason || "type_failed");
+          return await failStep(typeRes?.reason || "type_failed");
         }
+        if (s.pressEnter === true) await sleep(60);
+      } else if (action === "press_key") {
+        const keyRes = await runInTab(tabId, pagePressKeyStep, [s]);
+        if (!keyRes?.ok) {
+          return await failStep(keyRes?.reason || "press_key_failed");
+        }
+        await sleep(60);
       } else if (action === "wait_text") {
         const patternSource = String(s.pattern ?? s.query ?? "");
         const timeoutMs = Number.isInteger(s.timeoutMs) && s.timeoutMs > 0 ? s.timeoutMs : 4000;
@@ -749,7 +964,7 @@ export async function executePipeline(req = {}) {
           await sleep(delay);
         }
         if (!matched) {
-          return failStep("wait_text_timeout");
+          return await failStep("wait_text_timeout");
         }
       } else if (action === "read_text") {
         const maxChars = Number.isInteger(s.maxChars) && s.maxChars > 0 ? s.maxChars : 1400;
@@ -759,16 +974,33 @@ export async function executePipeline(req = {}) {
       } else if (action === "sleep") {
         const ms = Number.isInteger(s.ms) && s.ms >= 0 ? s.ms : 150;
         await sleep(ms);
+      } else if (action === "close_tab") {
+        if (s.urlPattern) {
+          const allTabs = await chrome.tabs.query({});
+          const targetIds = allTabs
+            .filter((t) => matchesPattern(t.url || t.pendingUrl || "", s.urlPattern))
+            .map((t) => t.id)
+            .filter(Number.isInteger);
+          if (targetIds.length > 0) {
+            await chrome.tabs.remove(targetIds);
+            for (const tid of targetIds) ephemeralTabIds.delete(tid);
+          }
+        } else if (Number.isInteger(tabId)) {
+          try {
+            await chrome.tabs.remove(tabId);
+            ephemeralTabIds.delete(tabId);
+          } catch {}
+        }
       } else if (action === "native_uia") {
-        return failStep("explicit_native_uia_step", { fallbackToUia: true });
+        return await failStep("explicit_native_uia_step", { fallbackToUia: true });
       } else {
-        return failStep(`unknown_step_action:${String(action)}`);
+        return await failStep(`unknown_step_action:${String(action)}`);
       }
 
       stepLogs.push({ idx, action, ms: Date.now() - startedAt, ok: true });
       completedSteps = idx + 1;
     } catch (err) {
-      return failStep(err?.message || "step_execution_error");
+      return await failStep(err?.message || "step_execution_error");
     }
   }
 
@@ -805,6 +1037,7 @@ export async function handleBridgeMessage(msg, sendFn) {
         url: t.url || "",
         active: Boolean(t.active),
         pinned: Boolean(t.pinned),
+        discarded: Boolean(t.discarded),
         status: t.status || "",
       }));
       sendFn({ id: msg.id, type: "result", payload: { ok: true, tabs } });
@@ -815,6 +1048,16 @@ export async function handleBridgeMessage(msg, sendFn) {
         payload: { ok: false, reason: err?.message || "list_tabs_failed", tabs: [] },
       });
     }
+    return;
+  }
+
+  if (msg.type === "reload_extension" && typeof msg.id === "string") {
+    sendFn({ id: msg.id, type: "result", payload: { ok: true, reloading: true } });
+    setTimeout(() => {
+      try {
+        chrome.runtime?.reload?.();
+      } catch {}
+    }, 40);
     return;
   }
 
@@ -906,6 +1149,11 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.alarms) {
     if (alarm?.name === ALARM_NAME) {
       connectBridge(false);
     }
+  });
+  chrome.tabs?.onActivated?.addListener(() => connectBridge(false));
+  chrome.tabs?.onCreated?.addListener(() => connectBridge(false));
+  chrome.tabs?.onUpdated?.addListener((_tabId, info) => {
+    if (info?.status === "complete") connectBridge(false);
   });
 
   ensureKeepAliveAlarm();

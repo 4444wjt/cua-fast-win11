@@ -182,7 +182,7 @@ const fastExt = (() => {
   }
   function isClickable(n) {
     if (!n || n.rowIndex === null) return false;
-    if (n.actions.includes("invoke") || n.actions.includes("select")) return true;
+    if (n.actions.includes("invoke") || n.actions.includes("select") || n.actions.includes("toggle") || n.actions.includes("expand")) return true;
     if (n.actions.length === 1 && n.actions[0] === "text") return false;
     return CLICKABLE.has(n.role);
   }
@@ -251,6 +251,7 @@ const fastExt = (() => {
       raw.push({
         dkey, token, altToken, iconToken, href, rowIndex: pn.rowIndex, role: pn.role,
         matchedId: node.id || null,
+        clickableTarget: isClickable(pn),
         label: (textNode && textNode.label) || node.label || pn.label || node.id || node.line.trim(),
         selected: Boolean(pn.selected || res.selected || node.selected), score
       });
@@ -263,6 +264,8 @@ const fastExt = (() => {
     }
     let out = Array.from(byK.values()).map(({ dkey, ...rest }) => rest);
     if (rolePrefer) { const pf = out.filter(o => o.role === rolePrefer); if (pf.length > 0) out = pf; }
+    const clickOnly = out.filter(o => o.clickableTarget);
+    if (clickOnly.length > 0) out = clickOnly;
     const exactOut = out.filter(o => (o.label || "").toLowerCase() === qLower || (o.matchedId || "").toLowerCase() === qLower);
     if (exactOut.length > 0) out = exactOut;
     out.sort((a, b) => b.score - a.score);
@@ -344,6 +347,9 @@ const fastExt = (() => {
     await cua.call("click", { pid, window_id: wid, element_token: cands[0].token, delivery_mode: "foreground" });
     await cua.call("hotkey", { pid, window_id: wid, keys: ["ctrl", "a"], delivery_mode: "foreground" });
     await cua.call("type_text", { pid, window_id: wid, text: String(text), delivery_mode: "foreground" });
+    if (opts.pressEnter === true) {
+      await cua.call("press_key", { pid, window_id: wid, key: "return", delivery_mode: "foreground" });
+    }
     await cua.sleep(100);
     return await read(pid, wid, 350);
   }
@@ -454,7 +460,13 @@ const fastExt = (() => {
         st = res.state;
         deliveryUsed = res.deliveryUsed;
       } else if (s.action === "type") {
-        st = await typeText(pid, wid, s.query, s.text, { st, exact: s.exact });
+        st = await typeText(pid, wid, s.query, s.text, { st, exact: s.exact, pressEnter: s.pressEnter });
+        deliveryUsed = "foreground";
+      } else if (s.action === "press_key") {
+        const keyArg = (s.key && String(s.key).toLowerCase() === "enter") ? "return" : (s.key || "return");
+        await cua.call("press_key", { pid, window_id: wid, key: keyArg, delivery_mode: "foreground" });
+        await cua.sleep(100);
+        st = await read(pid, wid, 400);
         deliveryUsed = "foreground";
       } else if (s.action === "wait_text") {
         const re = new RegExp(s.pattern || s.query, "i");
@@ -878,13 +890,18 @@ function extractWindowsList(res) {
   return [];
 }
 
-function pickBrowserWindow(windows, { pid = 0, wid = 0, windowTitle = "" } = {}) {
+function pickBrowserWindow(windows, { pid = 0, wid = 0, windowTitle = "", preferredApp = "" } = {}) {
   const list = Array.isArray(windows) ? windows : [];
   let candidates = list.filter((w) => w && typeof w === "object" && w.pid && w.window_id);
   if (pid > 0) candidates = candidates.filter((w) => w.pid === pid);
   if (wid > 0) candidates = candidates.filter((w) => w.window_id === wid);
   if (!pid && !wid) {
     candidates = candidates.filter((w) => /chrome|msedge/i.test(String(w.app_name || "")));
+    if (preferredApp) {
+      const prefRe = new RegExp(preferredApp, "i");
+      const preferred = candidates.filter((w) => prefRe.test(String(w.app_name || "")));
+      if (preferred.length > 0) candidates = preferred;
+    }
   }
   candidates = candidates.filter(
     (w) => !w.minimized && !(w.bounds && Number(w.bounds.x) <= -30000),
@@ -1064,6 +1081,27 @@ function main() {
     }
   }
 
+function computePipelineTimeoutMs(steps, explicitTimeoutMs) {
+  if (Number.isInteger(explicitTimeoutMs) && explicitTimeoutMs > 0) {
+    return explicitTimeoutMs;
+  }
+  let sum = 5000;
+  for (const s of Array.isArray(steps) ? steps : []) {
+    if (Number.isInteger(s?.timeoutMs) && s.timeoutMs > 0) {
+      sum += s.timeoutMs;
+    } else if (s?.action === "open_url") {
+      sum += 8000;
+    } else if (s?.action === "wait_text") {
+      sum += 4000;
+    } else if (s?.action === "sleep") {
+      sum += Number.isInteger(s?.ms) && s.ms >= 0 ? s.ms : 150;
+    } else {
+      sum += 1500;
+    }
+  }
+  return Math.min(90000, Math.max(15000, sum));
+}
+
   async function handleRunBrowserPipeline(msg) {
     const args =
       msg.params?.arguments && typeof msg.params.arguments === "object"
@@ -1092,6 +1130,7 @@ function main() {
     let remainingSteps = args.steps;
     let extHandoff = false;
     let extMeta = {};
+    let preferredApp = "";
 
     const hub = await getBridgeHub();
 
@@ -1116,6 +1155,10 @@ function main() {
         }
       } else {
         const st = await hub.getStatus();
+        const firstUa = String(st?.extensions?.[0]?.userAgent || "");
+        if (/Edg\//i.test(firstUa)) preferredApp = "msedge";
+        else if (/Chrome\//i.test(firstUa)) preferredApp = "chrome";
+
         if ((st?.connectedExtensions || 0) > 0 || mode === "extension") {
           const extRes = await hub.execPipeline({
             steps: args.steps,
@@ -1123,7 +1166,7 @@ function main() {
             urlPattern: args.urlPattern,
             windowTitle: args.windowTitle,
             activateTab: args.activateTab,
-            timeoutMs: args.timeoutMs,
+            timeoutMs: computePipelineTimeoutMs(args.steps, args.timeoutMs),
           });
           if (extRes?.reads && typeof extRes.reads === "object") {
             Object.assign(mergedReads, extRes.reads);
@@ -1205,6 +1248,7 @@ function main() {
           pid,
           wid,
           windowTitle: args.windowTitle,
+          preferredApp,
         });
         if (!chosen) {
           finalPayload = {

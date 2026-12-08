@@ -1,6 +1,6 @@
 {
   "name": "cua-fast-win11",
-  "version": "1.0.0",
+  "version": "1.0.3",
   "description": "Windows 11 dual-engine browser and UIA automation MCP bridging a silent MV3 browser extension with cua-driver --no-overlay, 1-call runPipeline, and >8.5 KB spill protection.",
   "type": "module",
   "license": "MIT",
@@ -8,7 +8,9 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "node skills/fast-web-ui-click/scripts/fast_click_helper.mjs --self-test && node tests/test_bridge_hub.mjs && node tests/test_proxy_router.mjs && node scripts/sanitize_audit.mjs",
+    "test": "node tests/run_suite.mjs",
+    "test:json": "node tests/run_suite.mjs --json",
+    "test:e2e": "node tests/live_win11_e2e.mjs",
     "setup": "node scripts/setup-extension.mjs",
     "bench:server": "node bench/portal_server.mjs",
     "audit": "node scripts/sanitize_audit.mjs"

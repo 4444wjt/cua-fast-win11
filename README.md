@@ -57,21 +57,24 @@ What `install.ps1` performs:
 
 Manual setup & template:
 - Run `npm run setup` directly if you already have `cua-driver.exe`.
-- Use [mcp_config.template.json](./mcp_config.template.json) (replace `<PATH_TO_REPO>` with your repository path) or [plugin.json](./plugin.json) for Antigravity plugin packaging.
+- Use [mcp_config.template.json](./mcp_config.template.json) (replace `<PATH_TO_REPO>` with your repository path; add `"--grant", "existing-profile"` to `args` when authorizing Engine B UIA access to already signed-in Chrome/Edge profiles) or [plugin.json](./plugin.json) for Antigravity plugin packaging.
 
 ## Verification & Deterministic Benchmark Portal
 
-### 1. Automated Verification Suite
+### 1. Automated Verification Suite (4-Tier QA Matrix)
 
 ```powershell
 npm test
+npm run test:json
+npm run test:e2e
 ```
 
-Runs:
-- `skills/fast-web-ui-click/scripts/fast_click_helper.mjs --self-test` (resolver, `isPureIcon`, `exactOut`, linter, and pipeline generator unit tests)
-- `tests/test_bridge_hub.mjs` (local `127.0.0.1` authenticated bridge hub tests)
-- `tests/test_proxy_router.mjs` (dual-engine proxy routing & spill threshold tests)
-- `scripts/sanitize_audit.mjs` (verifies gitignore hygiene, zero binaries, zero private paths/usernames/brands, and Windows 11-only compliance)
+Runs [tests/run_suite.mjs](./tests/run_suite.mjs) across **39 automated L1-L3 cases** (plus L4 live Windows 11 desktop verification in `tests/live_win11_e2e.mjs`). See [docs/TEST_SPECIFICATION.md](./docs/TEST_SPECIFICATION.md) for the complete 4-tier pyramid, 5 Windows 11 invariants (`INV-MIN`, `INV-FOC`, `INV-TRAY`, `INV-OVL`, `INV-CLEAN`), Engine A vs Engine B popup-boundary matrix, and sanitized 14-bug regression ledger:
+- **L1 (`TC-L1-01`..`TC-L1-23`)**: `skills/fast-web-ui-click/scripts/fast_click_helper.mjs --self-test` (target resolver, `isPureIcon`, toggle/expand clickability, `exactOut`, linter, and pipeline codegen)
+- **L2 (`TC-L2-01`..`TC-L2-08`)**: `tests/test_bridge_hub.mjs`, loopback `127.0.0.1:17321` security, MV3 zero-banner & dormant SW lifecycle, and Win32 focus/tray guards
+- **L3 (`TC-L3-01`..`TC-L3-08`)**: `tests/test_proxy_router.mjs`, eager schema budget, `>8.5 KB` spill proxy, config parity, portal identity, and `scripts/sanitize_audit.mjs` (Windows 11-only compliance)
+
+**Execution Popup Boundary**: **Engine A** (`mode="extension"`, or default `auto` on `http(s)://` tabs) operates silently in background memory with **0 popups and 0 focus steal**, including while minimized; **Engine B** (`mode="uia"` or fallback on `<input type="file">`, `edge://`, `chrome://`) performs brief foreground unocclusion only when Win32/UIA access is required and immediately restores exact caller focus + taskbar `WS_EX_TOPMOST`.
 
 ### 2. Deterministic SPA Stress Portal
 

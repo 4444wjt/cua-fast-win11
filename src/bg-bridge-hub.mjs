@@ -325,7 +325,7 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
       timeoutMs,
       (reason) => ({
         ok: false,
-        fallbackToUia: true,
+        fallbackToUia: reason !== "bridge_timeout",
         reason,
         completedSteps: 0,
         steps: [],

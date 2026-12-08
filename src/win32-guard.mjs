@@ -16,6 +16,10 @@ const WIN32_TYPE_DEF = [
   '  [DllImport("user32.dll", CharSet = CharSet.Auto)] public static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, string t);',
   '  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);',
   '  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr ins, int x, int y, int cx, int cy, uint f);',
+  '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);',
+  '  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();',
+  '  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool f);',
+  '  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);',
   "}",
 ].join("\n");
 
@@ -25,6 +29,39 @@ ${WIN32_TYPE_DEF}
 '@
 if (-not ("CuaFastWin32Guard" -as [type])) {
   Add-Type -TypeDefinition $sig -ErrorAction Stop
+}
+function Invoke-ForceForeground([IntPtr]$target) {
+  if ($target -eq [IntPtr]::Zero -or -not [CuaFastWin32Guard]::IsWindow($target)) {
+    return $false
+  }
+  if ([CuaFastWin32Guard]::GetForegroundWindow() -eq $target) {
+    return $true
+  }
+  $curFg = [CuaFastWin32Guard]::GetForegroundWindow()
+  [uint32]$fgPid = 0
+  $fgTid = if ($curFg -ne [IntPtr]::Zero) { [CuaFastWin32Guard]::GetWindowThreadProcessId($curFg, [ref]$fgPid) } else { [uint32]0 }
+  $myTid = [CuaFastWin32Guard]::GetCurrentThreadId()
+  $attached = $false
+  if ($fgTid -ne 0 -and $fgTid -ne $myTid) {
+    $attached = [CuaFastWin32Guard]::AttachThreadInput($fgTid, $myTid, $true)
+  }
+  try {
+    [void][CuaFastWin32Guard]::SetWindowPos($target, [IntPtr](-1), 0, 0, 0, 0, 0x0043)
+    [void][CuaFastWin32Guard]::SetWindowPos($target, [IntPtr](-2), 0, 0, 0, 0, 0x0043)
+    [void][CuaFastWin32Guard]::BringWindowToTop($target)
+    [void][CuaFastWin32Guard]::SetForegroundWindow($target)
+    Start-Sleep -Milliseconds 50
+    if ([CuaFastWin32Guard]::GetForegroundWindow() -ne $target) {
+      [CuaFastWin32Guard]::SwitchToThisWindow($target, $true)
+      [void][CuaFastWin32Guard]::SetForegroundWindow($target)
+      Start-Sleep -Milliseconds 60
+    }
+  } finally {
+    if ($attached) {
+      [void][CuaFastWin32Guard]::AttachThreadInput($fgTid, $myTid, $false)
+    }
+  }
+  return ([CuaFastWin32Guard]::GetForegroundWindow() -eq $target)
 }
 `.trim();
 
@@ -156,14 +193,10 @@ if (-not $valid) {
 } else {
   if ($wasMinimized) {
     [void][CuaFastWin32Guard]::ShowWindow($h, 9)
+    Start-Sleep -Milliseconds 80
   }
-  $fgOk = [CuaFastWin32Guard]::SetForegroundWindow($h)
-  Start-Sleep -Milliseconds 60
-  if ([CuaFastWin32Guard]::GetForegroundWindow().ToInt64() -ne ${target}) {
-    [CuaFastWin32Guard]::SwitchToThisWindow($h, $false)
-    $fgOk = [CuaFastWin32Guard]::SetForegroundWindow($h)
-    Start-Sleep -Milliseconds 90
-  }
+  $fgOk = Invoke-ForceForeground $h
+  Start-Sleep -Milliseconds 220
 }
 $nowFg = [CuaFastWin32Guard]::GetForegroundWindow().ToInt64()
 $ovHidden = 0
@@ -243,6 +276,12 @@ while (($ov = [CuaFastWin32Guard]::FindWindowEx([IntPtr]::Zero, $ov, "Cua.AgentC
     $ovHidden++
   }
 }
+$restored = $false
+$prev = [IntPtr]${prev}
+if (${prev} -gt 0 -and [CuaFastWin32Guard]::IsWindow($prev) -and [CuaFastWin32Guard]::IsWindowVisible($prev) -and -not [CuaFastWin32Guard]::IsIconic($prev)) {
+  $restored = Invoke-ForceForeground $prev
+  Start-Sleep -Milliseconds 60
+}
 $tr = [CuaFastWin32Guard]::FindWindowEx([IntPtr]::Zero, [IntPtr]::Zero, "Shell_TrayWnd", $null)
 $trayRestored = $false
 $trayTopMost = $false
@@ -256,20 +295,6 @@ if ($tr -ne [IntPtr]::Zero) {
   }
   $trayTopMost = (($ex -band 0x8) -ne 0)
   $trayExHex = "0x" + ([uint32]$ex).ToString("x")
-}
-$restored = $false
-$prev = [IntPtr]${prev}
-if (${prev} -gt 0 -and [CuaFastWin32Guard]::IsWindow($prev) -and [CuaFastWin32Guard]::IsWindowVisible($prev) -and -not [CuaFastWin32Guard]::IsIconic($prev)) {
-  if ([CuaFastWin32Guard]::GetForegroundWindow().ToInt64() -ne ${prev}) {
-    [void][CuaFastWin32Guard]::SetForegroundWindow($prev)
-    Start-Sleep -Milliseconds 50
-    if ([CuaFastWin32Guard]::GetForegroundWindow().ToInt64() -ne ${prev}) {
-      [CuaFastWin32Guard]::SwitchToThisWindow($prev, $false)
-      [void][CuaFastWin32Guard]::SetForegroundWindow($prev)
-      Start-Sleep -Milliseconds 60
-    }
-  }
-  $restored = ([CuaFastWin32Guard]::GetForegroundWindow().ToInt64() -eq ${prev})
 }
 Write-Output (@{
   ok = $true

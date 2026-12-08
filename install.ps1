@@ -97,9 +97,12 @@ Write-Host "`n[Antigravity mcp_config.json]" -ForegroundColor Yellow
     "cua-fast-win11": {
       "command": "node",
       "args": [
-        "$ProxyScriptPosix"
+        "$ProxyScriptPosix",
+        "--grant",
+        "existing-profile"
       ],
       "tools": {
+        "run_browser_pipeline": { "eager": true },
         "list_windows": { "eager": true },
         "get_window_state": { "eager": true },
         "verify_state": { "eager": true },
@@ -118,7 +121,9 @@ Write-Host "`n[Claude Code / Claude Desktop / Cursor mcpServers JSON]" -Foregrou
     "cua-fast-win11": {
       "command": "node",
       "args": [
-        "$ProxyScriptPosix"
+        "$ProxyScriptPosix",
+        "--grant",
+        "existing-profile"
       ]
     }
   }
@@ -129,5 +134,5 @@ Write-Host "`n[Codex CLI config.toml]" -ForegroundColor Yellow
 @"
 [mcp_servers.cua-fast-win11]
 command = "node"
-args = ["$ProxyScriptPosix"]
+args = ["$ProxyScriptPosix", "--grant", "existing-profile"]
 "@ | Write-Host

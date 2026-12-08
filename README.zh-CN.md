@@ -55,21 +55,24 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 4. 输出在 `chrome://extensions` 或 `edge://extensions` 开启开发者模式并加载已解压扩展（`extension\`）的操作指引。
 5. 自动生成可直接粘贴的 Antigravity、Claude Code / Claude Desktop、Cursor 与 Codex CLI MCP 配置片段。
 
-手动配置模板见 [mcp_config.template.json](./mcp_config.template.json)（将 `<PATH_TO_REPO>` 替换为本地仓库路径），Antigravity 插件清单见 [plugin.json](./plugin.json)。
+手动配置模板见 [mcp_config.template.json](./mcp_config.template.json)（将 `<PATH_TO_REPO>` 替换为本地仓库路径；如需授权 Engine B 原生 UIA 接管已登录的日常 Chrome/Edge Profile，请保留 `"--grant", "existing-profile"` 参数），Antigravity 插件清单见 [plugin.json](./plugin.json)。
 
 ## 验证与确定性压测门户
 
-### 1. 自动化验证套件
+### 1. 自动化验证套件（4 层 QA 质量体系）
 
 ```powershell
 npm test
+npm run test:json
+npm run test:e2e
 ```
 
-依次执行：
-- `skills/fast-web-ui-click/scripts/fast_click_helper.mjs --self-test`（目标解析、`isPureIcon`、`exactOut`、脚本 Lint 与流水线生成单测）
-- `tests/test_bridge_hub.mjs`（`127.0.0.1` 鉴权桥接测试）
-- `tests/test_proxy_router.mjs`（双引擎路由与 `>8.5 KB` 落盘代理测试）
-- `scripts/sanitize_audit.mjs`（校验 `.gitignore`、零二进制文件、零隐私路径/用户名/私有词汇及纯 Windows 11 合规性）
+执行 [tests/run_suite.mjs](./tests/run_suite.mjs) 中的 **39 项 L1-L3 自动化用例**（外加 `tests/live_win11_e2e.mjs` 提供的 L4 真机交互测试）。完整 4 层测试金字塔、5 项 Windows 11 桌面硬不变量（`INV-MIN` / `INV-FOC` / `INV-TRAY` / `INV-OVL` / `INV-CLEAN`）、Engine A 与 Engine B 弹窗边界矩阵及 14 项真机缺陷回归台账见 [docs/TEST_SPECIFICATION.md](./docs/TEST_SPECIFICATION.md)：
+- **L1（`TC-L1-01`..`TC-L1-23`）**：`skills/fast-web-ui-click/scripts/fast_click_helper.mjs --self-test`（目标解析、`isPureIcon`、toggle/expand 可点击性、`exactOut`、脚本 Lint 与流水线生成）
+- **L2（`TC-L2-01`..`TC-L2-08`）**：`tests/test_bridge_hub.mjs`、`127.0.0.1:17321` 鉴权隔离、MV3 零横幅与睡眠标签唤醒周期及 Win32 焦点/任务栏防护
+- **L3（`TC-L3-01`..`TC-L3-08`）**：`tests/test_proxy_router.mjs`、前 6 工具 Schema 预算、`>8.5 KB` 落盘代理、配置一致性、压测门户标题一致性与 `scripts/sanitize_audit.mjs`（纯 Windows 11 开源合规校验）
+
+**前台弹窗边界说明**：**Engine A**（`mode="extension"` 或 `http(s)://` 页面默认 `auto`）纯后台执行，**保证 0 弹窗、0 抢占焦点**（最小化状态下同样可用）；**Engine B**（仅在显式 `mode="uia"`、原生 `<input type="file">` 文件选择窗或 `edge://` / `chrome://` 系统页面触发）在必要时短促唤醒窗口并在结束后立即还原调用方焦点与任务栏置顶。
 
 ### 2. 确定性 SPA 压力测试门户
 

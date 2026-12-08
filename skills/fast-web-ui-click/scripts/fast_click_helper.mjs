@@ -207,7 +207,14 @@ function parseTreeNodes(treeMarkdown) {
 
 function isClickableNode(node) {
   if (!node || node.rowIndex === null) return false;
-  if (node.actions.includes("invoke") || node.actions.includes("select")) return true;
+  if (
+    node.actions.includes("invoke") ||
+    node.actions.includes("select") ||
+    node.actions.includes("toggle") ||
+    node.actions.includes("expand")
+  ) {
+    return true;
+  }
   if (node.actions.length === 1 && node.actions[0] === "text") return false;
   return CLICKABLE_ROLES.has(node.role);
 }
@@ -396,6 +403,7 @@ export function resolveTokenFromTree(snapshotId, treeMarkdown, targetQuery, opts
       score: roleMatchBonus + exactBonus + directClickBonus,
       matchedLine: node.line.trim(),
       ancestorLine: primaryNode.line.trim(),
+      clickableTarget: isClickableNode(primaryNode),
     });
   }
 
@@ -413,6 +421,8 @@ export function resolveTokenFromTree(snapshotId, treeMarkdown, targetQuery, opts
     const preferred = deduped.filter((d) => d.role === rolePrefer || d.matchedRole === rolePrefer);
     if (preferred.length > 0) deduped = preferred;
   }
+  const clickableOnly = deduped.filter((d) => d.clickableTarget);
+  if (clickableOnly.length > 0) deduped = clickableOnly;
   const exactOnly = deduped.filter(
     (d) =>
       (d.label || "").toLowerCase() === qLower ||
@@ -556,7 +566,7 @@ function parseNodes(treeMarkdown) {
 }
 function isClickable(n) {
   if (!n || n.rowIndex === null) return false;
-  if (n.actions.includes("invoke") || n.actions.includes("select")) return true;
+  if (n.actions.includes("invoke") || n.actions.includes("select") || n.actions.includes("toggle") || n.actions.includes("expand")) return true;
   if (n.actions.length === 1 && n.actions[0] === "text") return false;
   return CLICKABLE.has(n.role);
 }
@@ -1099,6 +1109,9 @@ const fastExt = (() => {
     await cua.call("click", { pid, window_id: wid, element_token: cands[0].token, delivery_mode: "foreground" });
     await cua.call("hotkey", { pid, window_id: wid, keys: ["ctrl", "a"], delivery_mode: "foreground" });
     await cua.call("type_text", { pid, window_id: wid, text: String(text), delivery_mode: "foreground" });
+    if (opts.pressEnter === true) {
+      await cua.call("press_key", { pid, window_id: wid, key: "return", delivery_mode: "foreground" });
+    }
     await cua.sleep(100);
     return await read(pid, wid, 350);
   }
@@ -1209,7 +1222,13 @@ const fastExt = (() => {
         st = res.state;
         deliveryUsed = res.deliveryUsed;
       } else if (s.action === "type") {
-        st = await typeText(pid, wid, s.query, s.text, { st, exact: s.exact });
+        st = await typeText(pid, wid, s.query, s.text, { st, exact: s.exact, pressEnter: s.pressEnter });
+        deliveryUsed = "foreground";
+      } else if (s.action === "press_key") {
+        const keyArg = (s.key && String(s.key).toLowerCase() === "enter") ? "return" : (s.key || "return");
+        await cua.call("press_key", { pid, window_id: wid, key: keyArg, delivery_mode: "foreground" });
+        await cua.sleep(100);
+        st = await read(pid, wid, 400);
         deliveryUsed = "foreground";
       } else if (s.action === "wait_text") {
         const re = new RegExp(s.pattern || s.query, "i");
@@ -1576,6 +1595,20 @@ export function runSelfTest() {
       hybridPipe.includes('"action":"native_uia"') &&
       validateRunScript(hybridPipe).valid,
     "Hybrid native_uia step contract compiles inside fastExt.runPipeline and passes validateRunScript",
+    results,
+  );
+
+  // 23. Toggle button switch with actions=[toggle,set_value] wins over static Text sibling with same label
+  const toggleTree = [
+    `- Window "Extensions - Microsoft Edge"`,
+    `  - [17] Document "扩展" [value="edge://extensions/" id=RootWebArea]`,
+    `    - [22] Text "开发人员模式" [actions=[text]]`,
+    `    - [23] Button "开发人员模式" [id=dev-switch selected=false actions=[toggle,set_value]]`,
+  ].join("\n");
+  const toggleRes = resolveTokenFromTree("s00000100", toggleTree, "开发人员模式");
+  assert(
+    toggleRes.length === 1 && toggleRes[0].token === "s00000100:23" && toggleRes[0].role === "Button",
+    "Toggle switch [23] Button (actions=[toggle]) resolves uniquely without static [22] Text ambiguity",
     results,
   );
 

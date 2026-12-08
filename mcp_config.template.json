@@ -3,8 +3,18 @@
     "cua-fast-win11": {
       "command": "node",
       "args": [
-        "<PATH_TO_REPO>/src/mcp-spill-proxy.mjs"
-      ]
+        "<PATH_TO_REPO>/src/mcp-spill-proxy.mjs",
+        "--grant",
+        "existing-profile"
+      ],
+      "tools": {
+        "run_browser_pipeline": { "eager": true },
+        "list_windows": { "eager": true },
+        "get_window_state": { "eager": true },
+        "verify_state": { "eager": true },
+        "run_steps": { "eager": true },
+        "run_script": { "eager": true }
+      }
     }
   }
 }
