@@ -1,6 +1,6 @@
 # cua-fast-win11
 
-Windows 11 dual-engine browser and UIA MCP combining a silent MV3 extension (**Engine A**: 0 popups, 0 focus steal) with `cua-driver --no-overlay` native UIA (**Engine B**), 1-call `run_browser_pipeline`, and `>8.5 KB` spill protection.
+Built for **Google Antigravity** on **Windows 11** (and compatible with standard Windows 11 MCP clients): dual-engine browser & UIA MCP combining a silent MV3 extension (**Engine A**: 0 popups, 0 focus steal) with `cua-driver --no-overlay` native UIA (**Engine B**), 1-call `run_browser_pipeline`, Top-6 eager schema dieting, and `>8.5 KB` spill protection.
 
 **English** | [简体中文](./README.zh-CN.md) | [QA Spec](./docs/TEST_SPECIFICATION.md) | [Fast-Click Skill](./skills/fast-web-ui-click/SKILL.md) | [Changelog](./CHANGELOG.md)
 
@@ -9,13 +9,13 @@ Windows 11 dual-engine browser and UIA MCP combining a silent MV3 extension (**E
 | Path | Role |
 |---|---|
 | [`install.ps1`](./install.ps1) | Windows 11 PowerShell installer & MCP config generator |
-| [`mcp_config.template.json`](./mcp_config.template.json) · [`plugin.json`](./plugin.json) | Ready-to-paste MCP client template (`--grant existing-profile`) & plugin manifest |
+| [`mcp_config.template.json`](./mcp_config.template.json) · [`plugin.json`](./plugin.json) | Google Antigravity plugin manifest (`6` eager + `58` lazy tools) & MCP template (`--grant existing-profile`) |
 | [`src/mcp-spill-proxy.mjs`](./src/mcp-spill-proxy.mjs) | Dual-engine router (`run_browser_pipeline`), Top-6 eager schema (`8,678 B`), `>8.5 KB` spill proxy |
 | [`src/bg-bridge-hub.mjs`](./src/bg-bridge-hub.mjs) | Authenticated `127.0.0.1:17321` HTTP + RFC-6455 WS hub (leader/peer auto-promotion) |
 | [`src/win32-guard.mjs`](./src/win32-guard.mjs) | Win32 `AttachThreadInput` unocclusion, exact `HWND` focus restore, `Shell_TrayWnd` `0x88` guard |
 | [`src/contracts.mjs`](./src/contracts.mjs) | 10-verb `STEP_ACTIONS` schema & `%LOCALAPPDATA%` secret management |
 | [`extension/`](./extension/manifest.json) | Silent MV3 bridge (**Engine A**): `0-popup` DOM pipeline, sleeping-tab wakeup, `reload_extension` |
-| [`skills/fast-web-ui-click/`](./skills/fast-web-ui-click/SKILL.md) | `isPureIcon` / `exactOut` resolver, script linter, and 1-call codegen (`fast_click_helper.mjs`) |
+| [`skills/fast-web-ui-click/`](./skills/fast-web-ui-click/SKILL.md) | Antigravity Skill, `isPureIcon` / `exactOut` resolver, script linter, and 1-call codegen (`fast_click_helper.mjs`) |
 | [`docs/TEST_SPECIFICATION.md`](./docs/TEST_SPECIFICATION.md) | 4-tier QA pyramid, 5 Win11 invariants (`INV-*`), and sanitized 14-bug regression ledger |
 | [`tests/`](./tests/run_suite.mjs) | 39-case L1–L3 QA runner (`run_suite.mjs --json`) & interactive desktop E2E (`live_win11_e2e.mjs`) |
 | [`bench/`](./bench/spa-portal.html) | Deterministic `127.0.0.1:18924` SPA benchmark portal & verified JSON telemetry |
@@ -34,7 +34,7 @@ Windows 11 dual-engine browser and UIA MCP combining a silent MV3 extension (**E
    powershell -ExecutionPolicy Bypass -File .\install.ps1
    ```
 2. **Load unpacked extension once**: open `chrome://extensions` or `edge://extensions` -> enable **Developer mode** -> **Load unpacked** -> select the `extension` folder.
-3. **Register MCP server**: copy [mcp_config.template.json](./mcp_config.template.json) into your MCP client (replace `<PATH_TO_REPO>`; keep `"--grant", "existing-profile"` when authorizing Engine B on signed-in profiles).
+3. **Connect to Google Antigravity (or any Windows 11 MCP client)**: load [plugin.json](./plugin.json) or copy [mcp_config.template.json](./mcp_config.template.json) (replace `<PATH_TO_REPO>`; `tools.*.eager: true` preserves Antigravity's KV cache alongside `0 ms` built-in `read_file` range reads on `>8.5 KB` spills; keep `"--grant", "existing-profile"` for Engine B signed-in access).
 
 ## Usage (`run_browser_pipeline`)
 
@@ -65,7 +65,7 @@ Run multi-step workflows in a single tool call:
 
 ```mermaid
 flowchart LR
-  Agent["MCP Client"] --> Proxy["mcp-spill-proxy.mjs (>8.5 KB spill + router)"]
+  Agent["Google Antigravity / MCP Host"] --> Proxy["mcp-spill-proxy.mjs (>8.5 KB spill + router)"]
   Proxy -->|"http(s):// DOM (0 popup)"| EngineA["Engine A: Silent MV3 Bridge (127.0.0.1:17321)"]
   Proxy -->|"OS dialogs / mode='uia'"| EngineB["Engine B: cua-driver (--no-overlay + Focus Restore + 0x88)"]
 ```
