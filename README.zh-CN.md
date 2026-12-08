@@ -1,104 +1,92 @@
 # cua-fast-win11
 
-> **仅面向 Windows 11** —— 双引擎浏览器与桌面 UI 自动化（UIA）MCP 方案：将静默 Manifest V3 浏览器扩展（**Engine A**）与 `cua-driver` Rust 原生 UIA（**Engine B**）融合，支持单次调用 `runPipeline` 与 `>8.5 KB` 响应落盘防爆上下文。
+面向 **Windows 11** 的双引擎浏览器与 UI 自动化（UIA）MCP：融合静默 Manifest V3 扩展（**Engine A**：零弹窗、零抢焦点）与 `cua-driver --no-overlay` 原生 UIA（**Engine B**），支持单次调用 `run_browser_pipeline` 与 `>8.5 KB` 响应落盘防爆上下文。
 
-[English Documentation (README.md)](./README.md)
+[English](./README.md) | **简体中文** | [QA 测试规范](./docs/TEST_SPECIFICATION.md) | [高速点击 Skill](./skills/fast-web-ui-click/SKILL.md) | [更新日志](./CHANGELOG.md)
 
-## 为什么现有方案在 Windows 11 上面临“不可能三角”
+## 仓库索引
 
-在 Windows 11 上自动化已登录网页工作流与原生桌面弹窗时，现有工具往往被迫在三者之间妥协：
+| 路径 | 职责 |
+|---|---|
+| [`install.ps1`](./install.ps1) | Windows 11 一键安装脚本与 MCP 配置片段生成器 |
+| [`mcp_config.template.json`](./mcp_config.template.json) · [`plugin.json`](./plugin.json) | 可直接粘贴的 MCP 配置模板（`--grant existing-profile`）与插件清单 |
+| [`src/mcp-spill-proxy.mjs`](./src/mcp-spill-proxy.mjs) | 双引擎调度路由（`run_browser_pipeline`）、Top-6 Schema 瘦身（`8,678 B`）、`>8.5 KB` 落盘代理 |
+| [`src/bg-bridge-hub.mjs`](./src/bg-bridge-hub.mjs) | `127.0.0.1:17321` 鉴权 HTTP + RFC-6455 WS 回环中心（多实例 Leader/Peer 自动切换） |
+| [`src/win32-guard.mjs`](./src/win32-guard.mjs) | Win32 `AttachThreadInput` 遮挡唤醒、精确 `HWND` 焦点还原与 `Shell_TrayWnd` `0x88` 防护 |
+| [`src/contracts.mjs`](./src/contracts.mjs) | 10 个 `STEP_ACTIONS` 动作契约与 `%LOCALAPPDATA%` 本地密钥读写 |
+| [`extension/`](./extension/manifest.json) | 静默 MV3 扩展（**Engine A**）：零弹窗 DOM 流水线、睡眠标签唤醒、`reload_extension` 热重载 |
+| [`skills/fast-web-ui-click/`](./skills/fast-web-ui-click/SKILL.md) | `isPureIcon` / `exactOut` 目标解析、脚本 Lint 与流水线生成器（`fast_click_helper.mjs`） |
+| [`docs/TEST_SPECIFICATION.md`](./docs/TEST_SPECIFICATION.md) | 4 层 QA 体系、5 项 Win11 桌面不变量（`INV-*`）与 14 项真机缺陷回归台账 |
+| [`tests/`](./tests/run_suite.mjs) | 39 项 L1–L3 自动化验证套件（支持 `--json`）与真机交互 E2E（`live_win11_e2e.mjs`） |
+| [`bench/`](./bench/spa-portal.html) | `127.0.0.1:18924` 确定性 SPA 压测门户与实测基准 JSON |
+| [`scripts/`](./scripts/setup-extension.mjs) | 本地密钥初始化（`setup-extension.mjs`）与隐私/纯 Win11 审计（`sanitize_audit.mjs`） |
+| [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) | GitHub Actions `windows-latest`（Node 20 & 22）持续集成 |
+| [`CHANGELOG.md`](./CHANGELOG.md) · [`CONTRIBUTING.md`](./CONTRIBUTING.md) · [`SECURITY.md`](./SECURITY.md) | 版本记录、PR 门禁（`npm test`）与 `127.0.0.1` 安全边界说明 |
 
-| 方案类型 | 优势 | Windows 11 痛点 |
-|---|---|---|
-| **CDP / Playwright 重启模式** | DOM 操作直接 | 需带远程调试端口重启浏览器，破坏已有登录态 Profile，且易触发自动化环境特征识别 |
-| **纯扩展类 MCP** | 可复用已登录标签页 | 交互弹窗打断流程；缺少单次 `runPipeline` 批处理与 `>8.5 KB` 落盘保护；无法接管 Windows 11 原生系统弹窗（`<input type="file">` 文件选择框、WinUI 3 / 资源管理器） |
-| **纯 UIA / 截图循环代理** | 覆盖桌面与系统弹窗 | 多轮看图拉高端到端耗时；窗口被遮挡时 `WindowOcclusionTrackerWin` 挂起渲染导致无 DOM/灰屏；纯图标+文字拆分链接漏点；网页 `<input>` 拒绝 UIA `ValuePattern`；全屏光标遮罩导致 Windows 11 任务栏 `Shell_TrayWnd` `WS_EX_TOPMOST` 从 `0x88` 降级为 `0x80` 消失 |
+## 快速开始（Windows 11）
 
-`cua-fast-win11` 通过 `127.0.0.1` 本地静默 MV3 桥接优先承接网页 DOM 操作，同时保留 `cua-driver` 原生桌面引擎负责防遮挡唤醒、系统文件对话框与原生 UIA 兜底，打破上述三难权衡。
+**环境要求**：Windows 11、Node.js `>= 20.0.0`、Google Chrome 或 Microsoft Edge、`%LOCALAPPDATA%\Programs\Cua\cua-driver\bin\cua-driver.exe`。
 
-## 架构设计
+1. **安装并生成本地回环密钥**（`install.ps1` 自动以 `-NoAutoStart -NoConnect -NoTest` 安装 `cua-driver`；已有驱动可加 `-SkipCuaInstall`）：
+   ```powershell
+   git clone https://github.com/4444wjt/cua-fast-win11.git
+   cd cua-fast-win11
+   powershell -ExecutionPolicy Bypass -File .\install.ps1
+   ```
+2. **加载一次已解压扩展**：在 `chrome://extensions` 或 `edge://extensions` 开启 **开发人员模式** -> **加载解压缩的扩展** -> 选择仓库内的 `extension` 目录。
+3. **接入 MCP 客户端**：复制 [mcp_config.template.json](./mcp_config.template.json)（替换 `<PATH_TO_REPO>`；若需授权 Engine B 接管已登录 Profile，保留 `"--grant", "existing-profile"`）。
+
+## 使用说明（`run_browser_pipeline`）
+
+单次工具调用完成多步闭环：
+
+```json
+{
+  "name": "run_browser_pipeline",
+  "arguments": {
+    "mode": "auto",
+    "steps": [
+      { "action": "open_url", "url": "https://example.com/", "newTab": true },
+      { "action": "type", "query": "search", "text": "Windows 11 UIA", "pressEnter": true },
+      { "action": "wait_text", "pattern": "UI Automation", "timeoutMs": 6000 },
+      { "action": "read_text", "key": "summary", "maxChars": 400 },
+      { "action": "close_tab" }
+    ]
+  }
+}
+```
+
+- **10 个流水线动作**：`open_url`（`newTab`）、`switch_tab`、`click`（`rolePrefer`、`allowMultiple`）、`type`（`pressEnter`）、`press_key`、`wait_text`、`read_text`、`sleep`、`close_tab`（`urlPattern`）、`native_uia`。
+- **前后台弹窗边界**：
+  - **Engine A（`mode="extension"` 或 `http(s)://` 默认 `auto`）**：**0 弹窗、0 抢焦点**（浏览器最小化或被遮挡时仍稳定运行）。
+  - **Engine B（`mode="uia"` 或 `<input type="file">`、`edge://`、`chrome://` 自动移交）**：仅在必须操作 Win32 原生对话框或系统页时短促唤醒窗口，并在完成后立即还原调用方 `HWND` 与任务栏置顶（`0x88`）。
+
+## 架构与实测基准
 
 ```mermaid
 flowchart LR
-  Agent["MCP Client / Agent"] --> Proxy["mcp-spill-proxy.mjs (>8.5 KB spill + router)"]
-  Proxy --> EngineA["Engine A: Silent MV3 Extension (127.0.0.1 bridge, 0 popup)"]
-  Proxy --> EngineB["Engine B: cua-driver (--no-overlay + Background-First + Focus-Restore + Shell_TrayWnd 0x88)"]
-  EngineA <-->|"Auto handoff (native OS dialogs / occluded DOM)"| EngineB
+  Agent["MCP 客户端"] --> Proxy["mcp-spill-proxy.mjs (>8.5 KB 落盘 + 路由)"]
+  Proxy -->|"http(s):// DOM 零弹窗"| EngineA["Engine A: 静默 MV3 扩展 (127.0.0.1:17321)"]
+  Proxy -->|"原生文件窗 / mode='uia'"| EngineB["Engine B: cua-driver (--no-overlay + 焦点还原 + 0x88)"]
 ```
 
-### Windows 11 关键工程防错机制
+Windows 11 真机实测数据（[VERIFIED_DUAL_ENGINE_E2E.json](./bench/VERIFIED_DUAL_ENGINE_E2E.json) 及真实浏览器验证）：
 
-- **静默 Engine A（`extension/` + `src/bg-bridge-hub.mjs`）**：通过 `127.0.0.1` 回环桥接通信，鉴权密钥存放在仓库外的 `%LOCALAPPDATA%\cua-fast-win11\bridge-secret.json`（同步写入已被 `.gitignore` 忽略的 `extension/bridge-config.json`），零弹窗执行标签页切换、受控输入框输入与 `runPipeline` 连续动作。
-- **Engine B（`cua-driver --no-overlay`）与任务栏置顶保护**：以 `--no-overlay` 启动 `cua-driver`；解除窗口遮挡时优先使用 `SetForegroundWindow`（仅在必要时回退 `SwitchToThisWindow(..., false)`），显式隐藏残留 `Cua.AgentCursorOverlay` 窗口，并校验恢复 `Shell_TrayWnd` 的 `WS_EX_TOPMOST`（`0x88`）状态，防止操作最大化浏览器后底部任务栏消失。
-- **双向纯图标配对与精确收口**：通过 `isPureIcon` 将无字 SVG 图标链接与相邻文字兄弟链接合并，并通过 `exactOut` 精确标签收口消除正文干扰串导致的假歧义，同时防止把邻近 `<input>` 的 `.course-card` 误判为搜索框图标。
-- **超限结果自动落盘（`>8.5 KB`）**：超长无障碍树或页面文本自动无损写入 `%LOCALAPPDATA%\cua-driver\spills\`，仅向模型返回精简摘要与路径以便按行范围精确读取。
-
-## 运行前提（Windows 11）
-
-- **操作系统**：Windows 11
-- **Node.js**：`>= 20.0.0`
-- **浏览器**：Google Chrome 或 Microsoft Edge（支持加载已解压的 MV3 扩展）
-- **原生驱动**：位于 `%LOCALAPPDATA%\Programs\Cua\cua-driver\bin\cua-driver.exe` 的 `cua-driver`
-
-## 快速安装
-
-在仓库根目录执行安装脚本：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-```
-
-`install.ps1` 执行步骤：
-1. 检查 `node -v` 是否满足 `>= 20.0.0`。
-2. 检查 `%LOCALAPPDATA%\Programs\Cua\cua-driver\bin\cua-driver.exe`，缺失且用户确认后以 `-NoAutoStart -NoConnect -NoTest` 静默安装并执行 `cua-driver telemetry disable`（可传 `-SkipCuaInstall` 跳过）。
-3. 运行 `npm run setup`（即 `node scripts/setup-extension.mjs`），生成本地桥接密钥及 `extension/bridge-config.json`。
-4. 输出在 `chrome://extensions` 或 `edge://extensions` 开启开发者模式并加载已解压扩展（`extension\`）的操作指引。
-5. 自动生成可直接粘贴的 Antigravity、Claude Code / Claude Desktop、Cursor 与 Codex CLI MCP 配置片段。
-
-手动配置模板见 [mcp_config.template.json](./mcp_config.template.json)（将 `<PATH_TO_REPO>` 替换为本地仓库路径；如需授权 Engine B 原生 UIA 接管已登录的日常 Chrome/Edge Profile，请保留 `"--grant", "existing-profile"` 参数），Antigravity 插件清单见 [plugin.json](./plugin.json)。
-
-## 验证与确定性压测门户
-
-### 1. 自动化验证套件（4 层 QA 质量体系）
-
-```powershell
-npm test
-npm run test:json
-npm run test:e2e
-```
-
-执行 [tests/run_suite.mjs](./tests/run_suite.mjs) 中的 **39 项 L1-L3 自动化用例**（外加 `tests/live_win11_e2e.mjs` 提供的 L4 真机交互测试）。完整 4 层测试金字塔、5 项 Windows 11 桌面硬不变量（`INV-MIN` / `INV-FOC` / `INV-TRAY` / `INV-OVL` / `INV-CLEAN`）、Engine A 与 Engine B 弹窗边界矩阵及 14 项真机缺陷回归台账见 [docs/TEST_SPECIFICATION.md](./docs/TEST_SPECIFICATION.md)：
-- **L1（`TC-L1-01`..`TC-L1-23`）**：`skills/fast-web-ui-click/scripts/fast_click_helper.mjs --self-test`（目标解析、`isPureIcon`、toggle/expand 可点击性、`exactOut`、脚本 Lint 与流水线生成）
-- **L2（`TC-L2-01`..`TC-L2-08`）**：`tests/test_bridge_hub.mjs`、`127.0.0.1:17321` 鉴权隔离、MV3 零横幅与睡眠标签唤醒周期及 Win32 焦点/任务栏防护
-- **L3（`TC-L3-01`..`TC-L3-08`）**：`tests/test_proxy_router.mjs`、前 6 工具 Schema 预算、`>8.5 KB` 落盘代理、配置一致性、压测门户标题一致性与 `scripts/sanitize_audit.mjs`（纯 Windows 11 开源合规校验）
-
-**前台弹窗边界说明**：**Engine A**（`mode="extension"` 或 `http(s)://` 页面默认 `auto`）纯后台执行，**保证 0 弹窗、0 抢占焦点**（最小化状态下同样可用）；**Engine B**（仅在显式 `mode="uia"`、原生 `<input type="file">` 文件选择窗或 `edge://` / `chrome://` 系统页面触发）在必要时短促唤醒窗口并在结束后立即还原调用方焦点与任务栏置顶。
-
-### 2. 确定性 SPA 压力测试门户
-
-```powershell
-npm run bench:server
-```
-
-启动 [bench/portal_server.mjs](./bench/portal_server.mjs)（监听 `http://127.0.0.1:18924/`），托管 [bench/spa-portal.html](./bench/spa-portal.html)，`GET /health` 返回 `{"ok":true,"title":"cua-fast-win11 Benchmark Portal"}`。
-
-该门户复现 4 类确定性 Windows 11 自动化复杂场景：
-1. **正文干扰串 + 纯图标/文字拆分导航**：首页 Hero 正文故意包含 `"请点击右上角「进入学堂」进入课程工作台"`，顶部 `.nav-entry` 拆分为纯 SVG 图标链接 `#entryIcon` 与文字链接 `#entryText`（`进入学堂`），路由至 `#/workspace`。
-2. **标准 ARIA 选项卡**：`我教的课` 与 `我听的课`（`role="tab"`，`aria-selected`）。
-3. **受控搜索框邻接课程卡片**：`<input class="search-box">` 与 `.course-card`（`role="listitem"`，含 `面向对象程序设计（Java）` 等卡片）直接同级邻接，用于检验 `isPureIcon` 兄弟安全边界。
-4. **课程详情与原生文件弹窗移交**：点击进入 `#/course/java-101` 并切换到 `教学日志`，展示 `主讲教师：张教授`、`最新进度：第 12 周 · 接口与多态`，并提供 `<input id="homeworkFile" type="file" aria-label="上传实验报告" />` 供 Engine A 向 Engine B 原生 Windows 11 文件选择器移交测试。
-
-### 3. Windows 11 真机 E2E 实测数据（`bench/VERIFIED_DUAL_ENGINE_E2E.json`）
-
-在 Windows 11 交互桌面上，先通过 Win32 `SW_MINIMIZE` 将浏览器窗口完全最小化到任务栏，再实测 `node tests/live_win11_e2e.mjs`：
-
-| 验证维度 | 实测结果 |
+| 验证项目 | 实测结果 |
 |---|---|
-| **Schema 瘦身（`tools/list`）** | 共 `64` 个工具，前 6 个高频工具 Schema 合计 `8,678 B`（`run_browser_pipeline` 置首） |
-| **Engine A（最小化静默 1-Call 8 步闭环）** | 外层 `514 ms` / 内核 `510 ms`，`remainedMinimized: true`，`focusStolen: false`，`trayExHex: "0x88"`，`overlayCount: 0` |
-| **混合边界移交（`<input type="file">`）** | 秒级拦截并返回 `fallbackToUia: true`、`reason: "file_dialog_requires_uia"`，浏览器保持最小化不卡死 |
-| **Engine B（Win11 UIA 兜底 3 步闭环）** | `uia-background-first`（内核 `1,406 ms` / 外层 `2,597 ms`，按钮点击走纯后台 `background`），`focusRestoredExact: true`，`trayExHex: "0x88"`，`overlayCount: 0` |
+| 工具 Schema 瘦身（`tools/list`） | 共 `64` 个工具，前 6 个高频工具合计 `8,678 B`（`run_browser_pipeline` 置首） |
+| Engine A（最小化 8 步压测闭环） | 内核 `510 ms` / 外层 `514 ms`，`remainedMinimized: true`，`focusStolen: false` |
+| Engine A（最小化后台临时标签检索并关闭） | 内核 `977 ms` / 外层 `979 ms`，`focusStolen: false`，`0` 标签残留 |
+| Engine B（被遮挡窗口 `mode="uia"` 还原） | 内核 `133 ms`–`1,406 ms`，`focusRestoredExact: true`，`trayExHex: "0x88"`，`overlayCount: 0` |
 
-## 开源许可
+## 验证与开源许可
+
+```powershell
+npm test             # 运行 39 项 L1-L3 QA 用例（解析器/回环桥/路由落盘/合规审计）
+npm run test:json    # 输出结构化 JSON 测试报告
+npm run test:e2e     # 运行 Windows 11 桌面与浏览器真机 E2E
+npm run bench:server # 启动确定性 SPA 压测门户（http://127.0.0.1:18924/）
+npm run audit        # 开源脱敏、零二进制与纯 Windows 11 合规审查
+```
 
 [MIT](./LICENSE)

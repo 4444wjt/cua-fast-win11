@@ -2,6 +2,25 @@
   "name": "cua-fast-win11",
   "version": "1.0.3",
   "description": "Windows 11 dual-engine browser and UIA automation MCP bridging a silent MV3 browser extension with cua-driver --no-overlay, 1-call runPipeline, and >8.5 KB spill protection.",
+  "homepage": "https://github.com/4444wjt/cua-fast-win11",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/4444wjt/cua-fast-win11.git"
+  },
+  "bugs": {
+    "url": "https://github.com/4444wjt/cua-fast-win11/issues"
+  },
+  "files": [
+    "extension/",
+    "skills/",
+    "src/",
+    "scripts/",
+    "plugin.json",
+    "mcp_config.template.json",
+    "install.ps1",
+    "README.md",
+    "README.zh-CN.md"
+  ],
   "type": "module",
   "license": "MIT",
   "engines": {
