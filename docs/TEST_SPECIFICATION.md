@@ -5,11 +5,11 @@
 | Tier | Scope | Execution Target | Automation & Cases | Entry Command |
 | :--- | :--- | :--- | :--- | :--- |
 | **L1 — Pure Unit & Static Analysis** | UIA node scoring, `isPureIcon`, toggle/expand clickability, static `Text` filtering, `exactOut`, linter, and `runPipeline` script emission | In-process Node.js ESM (`fast_click_helper.mjs`) | **23 automated cases** (`TC-L1-01`..`TC-L1-23`) | `npm test` / `node tests/run_suite.mjs` |
-| **L2 — Security, Bridge & Win32 Guards** | `127.0.0.1:17321` loopback binding, RFC-6455 WS Bearer/Origin checks, peer promotion, MV3 zero-banner manifest, dormant SW wakeup, sleeping-tab reload, `AttachThreadInput`, tray topmost healing | In-process + loopback HTTP/WS (`contracts.mjs`, `bg-bridge-hub.mjs`, `win32-guard.mjs`, `extension/background.js`) | **8 automated cases** (`TC-L2-01`..`TC-L2-08`) | `npm test` / `node tests/test_bridge_hub.mjs` |
+| **L2 — Security, Bridge & Win32 Guards** | `127.0.0.1:17321` loopback binding, RFC-6455 WS Bearer/Origin checks, peer promotion, MV3 zero-banner manifest, dormant SW wakeup, sleeping-tab reload, `AttachThreadInput`, tray topmost healing, multi-profile routing | In-process + loopback HTTP/WS (`contracts.mjs`, `bg-bridge-hub.mjs`, `win32-guard.mjs`, `extension/background.js`) | **9 automated cases** (`TC-L2-01`..`TC-L2-09`) | `npm test` / `node tests/test_bridge_hub.mjs` |
 | **L3 — Dual-Engine Router, Spill, Identity & Compliance** | Top-6 eager schema byte budgets (`<= 900 B` / `<= 4500 B`), Engine A primary route, Engine A->B fallback, explicit `mode="uia"`, `>8,500 B` spill proxy, config parity, portal HTML identity, open-source privacy & Windows 11-only gate | Child-process MCP stdio JSON-RPC + static/git audits (`mcp-spill-proxy.mjs`, `sanitize_audit.mjs`) | **8 automated cases** (`TC-L3-01`..`TC-L3-08`) | `npm test` / `npm run test:json` |
 | **L4 — Live Interactive Windows 11 E2E** | Real Chromium/Edge browser automation on Windows 11 desktop (`WinSta0\Default`): minimized SPA pipelines, temp background tab lifecycle, native `#32770`/`IFileOpenDialog` fallback, focus & taskbar invariants | Interactive desktop Chromium/Edge + `cua-driver.exe` | **4 live scenarios** (`TC-L4-01`..`TC-L4-04`) | `npm run test:e2e` (`tests/live_win11_e2e.mjs`) |
 
-Total automated regression suite: **39 deterministic cases** (`23 L1 + 8 L2 + 8 L3`), gating every CI build on `windows-latest` across Node 20 and Node 22.
+Total automated regression suite: **40 deterministic cases** (`23 L1 + 9 L2 + 8 L3`), gating every CI build on `windows-latest` across Node 20 and Node 22.
 
 ---
 
@@ -45,14 +45,15 @@ Run via `skills/fast-web-ui-click/scripts/fast_click_helper.mjs --self-test` and
 | `TC-L1-16`..`TC-L1-20` | Closed-loop & pipeline codegen | `buildClosedLoopRunScript` & `buildMultiStepPipelineScript` emission, poll backoff intervals, SPA reload guard, URL normalization |
 | `TC-L1-21`..`TC-L1-23` | Edge/Chromium clickability parity | `rolePrefer` narrowing, `actions=[toggle,expand]` recognition, suppressing static `Text` `[actions=[text]]` false ambiguity against real toggle buttons |
 
-### Tier L2 — Bridge Security, MV3 Lifecycle & Win32 Guard (`TC-L2-01` .. `TC-L2-08`)
+### Tier L2 — Bridge Security, MV3 Lifecycle & Win32 Guard (`TC-L2-01` .. `TC-L2-09`)
 
 | Test ID | Assertion | Artifact / Module |
 | :--- | :--- | :--- |
 | `TC-L2-01` | `BRIDGE_HOST === "127.0.0.1"` and `BRIDGE_DEFAULT_PORT === 17321` | `src/contracts.mjs` |
-| `TC-L2-02` | `STEP_ACTIONS` exports exact 10-verb pipeline contract | `src/contracts.mjs` |
+| `TC-L2-02` | `STEP_ACTIONS` exports exact 11-verb pipeline contract (including `read_fields`) | `src/contracts.mjs` |
 | `TC-L2-03` | `extension/manifest.json` restricts permissions to `["scripting","tabs","alarms"]` (zero `"debugger"` infobar) | `extension/manifest.json` |
 | `TC-L2-04` | Extension SW implements `ROLE_PREFER_SELECTORS`, `candidates` payload, `chrome.tabs` wakeup hooks, `ephemeralTabIds` cleanup, `wakeTabIfNeeded` + transient frame-swap retry, and silent `reload_extension` WS handler | `extension/background.js` |
+| `TC-L2-09` | Engine A and hub support ARIA combobox/option, sibling labels, `read_fields`, `tab_not_found` failover, OAuth/pointer clicks, and `/api/reload` | `extension/background.js`, `src/bg-bridge-hub.mjs` |
 | `TC-L2-05` | Loopback hub enforces Bearer/`Origin` rejection and disables UIA steal on `bridge_timeout` | `src/bg-bridge-hub.mjs` |
 | `TC-L2-06` | Win32 guard implements `AttachThreadInput`, `Invoke-ForceForeground`, `Shell_TrayWnd` heal, and overlay hide | `src/win32-guard.mjs` |
 | `TC-L2-07` | Authenticated RFC-6455 HTTP/WS hub, multi-instance leader->peer auto-promotion, and mocked DOM executor suite (`ALL_BRIDGE_HUB_TESTS_PASSED`) | `tests/test_bridge_hub.mjs` |
@@ -82,9 +83,9 @@ Run via `skills/fast-web-ui-click/scripts/fast_click_helper.mjs --self-test` and
 
 ---
 
-## 4. Sanitized Real-Browser Defect & Regression Ledger (`BUG-01` .. `BUG-14`)
+## 4. Sanitized Real-Browser Defect & Regression Ledger (`BUG-01` .. `BUG-18`)
 
-All 14 defects below were uncovered during live real-browser desktop testing on Windows 11 and sealed with permanent code + test gates:
+All 18 defects below were uncovered during live real-browser desktop testing on Windows 11 and sealed with permanent code + test gates:
 
 | Bug ID | Defect Discovered in Live Testing | Root Cause | Fix Implemented | Regression Guard |
 | :--- | :--- | :--- | :--- | :--- |
@@ -102,13 +103,17 @@ All 14 defects below were uncovered during live real-browser desktop testing on 
 | `BUG-12` | Occluded browser behind maximized window failed UIA DOM rebuild under Windows 11 Foreground Lock | Hidden child PowerShell `SetForegroundWindow` blocked without thread input attach | Added `AttachThreadInput` + `HWND_TOPMOST -> HWND_NOTOPMOST` + `Shell_TrayWnd` topmost re-verify | `TC-L2-06`, `TC-L4-03` |
 | `BUG-13` | Rapid navigation right after sleeping-tab reload raced `Frame with ID 0 was removed.` | `chrome.scripting.executeScript` hit transient main-frame swap during async reload | Added 3-attempt transient frame-swap retry in `runInTab` + post-reload settle wait | `TC-L2-04`, `TC-L4-01` |
 | `BUG-14` | Reloading unpacked extension builds required opening internal extensions UI in foreground | No silent WebSocket RPC for self-reloading the Service Worker | Added `{ type: "reload_extension" }` WS handler calling `chrome.runtime.reload()` | `TC-L2-04`, `TC-L2-07` |
+| `BUG-15` | React/Radix custom `[role="combobox"]` and sibling-labeled form controls missed by native input selectors | `pageClickStep`/`pageTypeStep` missed `[role="combobox"]`/`[role="option"]` and single-field sibling text labels | Added Combobox/Option selectors, sibling-label resolution, native `<select>`, and `read_fields` verb | `TC-L2-02`, `TC-L2-07`, `TC-L2-09` |
+| `BUG-16` | Multi-browser sessions (`Chrome` + `Edge`) routed only to a single active extension socket | Hub did not aggregate tabs or sort extensions by browser/SemVer with `POST /api/reload` | Added `detectBrowserName`, `compareSemver`, aggregated `/api/tabs`, `/api/reload` broadcast, and `browser` routing | `TC-L2-07`, `TC-L2-09` |
+| `BUG-17` | OAuth account chooser links, checkboxes, and `cursor: pointer` divs were unclickable | Clickable list missed `[role="link"]`, `[data-identifier]`, `input[type="checkbox"]`, and pointer leaf nodes | Expanded selector coverage + Pass 3 `cursor: pointer` fallback and `checked`/`disabled` state in `read_fields` | `TC-L2-07`, `TC-L2-09` |
+| `BUG-18` | Multi-profile Chrome connections hijacked `req.tabId` belonging to another profile | `resolveTargetTabId` swallowed `chrome.tabs.get(req.tabId)` errors with empty `catch {}` and fell through to `findMatchingTab()` | Throw `tab_not_found:<id>` when explicit `req.tabId` is absent so hub fails over to the owning profile | `TC-L2-07`, `TC-L2-09` |
 
 ---
 
 ## 5. Execution & CI Commands
 
 ```powershell
-# Run unified 39-case L1-L3 automated test matrix
+# Run unified 40-case L1-L3 automated test matrix
 npm test
 
 # Emit structured JSON QA report for CI pipelines

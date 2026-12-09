@@ -191,13 +191,17 @@ async function waitForTabHttpReady(tabId, timeoutMs = 4000) {
 
 async function resolveTargetTabId(req) {
   if (Number.isInteger(req?.tabId)) {
+    let existing = null;
     try {
-      const existing = await withTimeout(chrome.tabs.get(req.tabId), 2000, "tabs_get_timeout");
-      if (existing && Number.isInteger(existing.id)) {
-        await wakeTabIfNeeded(existing.id);
-        return { tabId: existing.id, createdUrl: null };
-      }
-    } catch {}
+      existing = await withTimeout(chrome.tabs.get(req.tabId), 2000, "tabs_get_timeout");
+    } catch {
+      throw new Error(`tab_not_found:${req.tabId}`);
+    }
+    if (existing && Number.isInteger(existing.id)) {
+      await wakeTabIfNeeded(existing.id);
+      return { tabId: existing.id, createdUrl: null };
+    }
+    throw new Error(`tab_not_found:${req.tabId}`);
   }
 
   const firstStep = Array.isArray(req?.steps) ? req.steps[0] : null;
@@ -297,12 +301,15 @@ function pageClickStep(step) {
   }
 
   const INTERACTIVE_SELECTOR =
-    'a, button, input[type="button"], input[type="submit"], input[type="file"], [role="button"], [role="tab"], [role="listitem"], [role="menuitem"], [onclick], .course-card, .subtab, .tab-btn, label';
+    'a, button, input[type="button"], input[type="submit"], input[type="file"], input[type="checkbox"], input[type="radio"], [role="button"], [role="tab"], [role="listitem"], [role="menuitem"], [role="combobox"], [role="option"], [role="radio"], [role="checkbox"], [role="link"], [aria-haspopup="listbox"], [data-identifier], [tabindex="0"], select, option, [onclick], .course-card, .subtab, .tab-btn, label';
   const TAB_SELECTOR = '[role="tab"], [aria-selected], .tab-btn, .subtab';
   const WRAPPER_SELECTOR = '[role="listitem"], .nav-entry, .course-card';
   const SPECIFIC_INTERACTIVE_SELECTOR =
-    'a, button, input[type="button"], input[type="submit"], input[type="file"], [role="button"], [role="tab"], [role="menuitem"], label';
+    'a, button, input[type="button"], input[type="submit"], input[type="file"], input[type="checkbox"], input[type="radio"], [role="button"], [role="tab"], [role="menuitem"], [role="combobox"], [role="option"], [role="radio"], [role="checkbox"], [role="link"], [aria-haspopup="listbox"], [data-identifier], select, option, label';
   const SKIP_ANCESTORS = new Set(["HTML", "BODY", "MAIN", "HEADER", "NAV"]);
+  const GROUP_STOP_TAGS = new Set(["HTML", "BODY", "MAIN", "HEADER", "NAV", "FORM", "DIALOG"]);
+  const FIELD_CONTROL_SELECTOR =
+    'input:not([type="hidden"]):not([type="file"]):not([type="button"]):not([type="submit"]), textarea, [contenteditable="true"], select, [role="combobox"], [aria-haspopup="listbox"]';
 
   const isFileInput = (el) =>
     Boolean(el && el.tagName === "INPUT" && String(el.type || "").toLowerCase() === "file");
@@ -357,9 +364,70 @@ function pageClickStep(step) {
       push(el.value);
     }
     push(el.id);
-    if (isFileInput(el) && el.labels) {
+    push(el.getAttribute?.("data-identifier"));
+    push(el.getAttribute?.("data-email"));
+    const labelledBy = el.getAttribute?.("aria-labelledby");
+    if (labelledBy && typeof document.getElementById === "function") {
+      const refTexts = [];
+      for (const refId of String(labelledBy).split(/\s+/).filter(Boolean)) {
+        const refEl = document.getElementById(refId);
+        if (refEl) {
+          const t = refEl.innerText || refEl.textContent;
+          push(t);
+          if (norm(t)) refTexts.push(norm(t));
+        }
+      }
+      if (refTexts.length > 1) push(refTexts.join(" "));
+    }
+    if (el.labels) {
       for (const lbl of el.labels) {
         push(lbl.innerText || lbl.textContent);
+      }
+    }
+    if (el.id) {
+      const escapedId =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(el.id)
+          : el.id;
+      for (const lbl of document.querySelectorAll?.(`label[for="${escapedId}"]`) || []) {
+        push(lbl.innerText || lbl.textContent);
+      }
+    }
+    const parentLabel = el.closest?.("label");
+    if (parentLabel) {
+      push(parentLabel.innerText || parentLabel.textContent);
+    }
+    if (el.matches?.(FIELD_CONTROL_SELECTOR)) {
+      let anc = el.parentElement;
+      for (let depth = 0; anc && depth < 4; depth += 1, anc = anc.parentElement) {
+        if (GROUP_STOP_TAGS.has(anc.tagName) || anc.getAttribute?.("role") === "dialog") break;
+        const rawCtrls = Array.from(anc.querySelectorAll?.(FIELD_CONTROL_SELECTOR) || []).filter(isVisible);
+        const topCtrls = rawCtrls.filter(
+          (c) => !rawCtrls.some((other) => other !== c && other.contains?.(c)),
+        );
+        if (topCtrls.length === 1 && (topCtrls[0] === el || topCtrls[0].contains?.(el))) {
+          const blockTexts = [];
+          const walk = (node) => {
+            if (!node || node === el || el.contains?.(node)) return;
+            if (node.getAttribute?.("role") === "listbox" || node.getAttribute?.("role") === "option") return;
+            const kids = Array.from(node.children || []).filter((c) => !c.contains?.(el) && c !== el);
+            if (kids.length === 0) {
+              const t = norm(node.innerText || node.textContent);
+              if (t && t !== "清除" && t !== "clear") {
+                push(t);
+                blockTexts.push(t);
+              }
+              return;
+            }
+            for (const kid of kids) walk(kid);
+            const nodeT = norm(node.innerText || node.textContent);
+            if (nodeT && !node.contains?.(el)) push(nodeT);
+          };
+          for (const ch of Array.from(anc.children || [])) walk(ch);
+          if (blockTexts.length > 0) push(blockTexts.join(" "));
+          break;
+        }
+        if (topCtrls.length > 1) break;
       }
     }
     const svg = el.querySelector?.("svg");
@@ -431,6 +499,24 @@ function pageClickStep(step) {
     }
   }
 
+  if (exactList.length === 0 && substrList.length === 0) {
+    for (const el of document.querySelectorAll("li, div, span")) {
+      if (SKIP_ANCESTORS.has(el.tagName) || !isVisible(el)) continue;
+      const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (!cs || cs.cursor !== "pointer") continue;
+      const tier = classify(el);
+      if (tier) recordCandidate(el, tier);
+    }
+    const filterNested = (list) =>
+      list.filter((outer) => !list.some((inner) => inner !== outer && outer.contains?.(inner)));
+    const prunedExact = filterNested(exactList);
+    exactList.length = 0;
+    exactList.push(...prunedExact);
+    const prunedSub = filterNested(substrList);
+    substrList.length = 0;
+    substrList.push(...prunedSub);
+  }
+
   let cands = exactList.length > 0 ? exactList : substrList;
 
   if (cands.length > 1) {
@@ -479,8 +565,10 @@ function pageClickStep(step) {
     Hyperlink: 'a, [role="link"]',
     Button: 'button, input[type="button"], input[type="submit"], [role="button"]',
     TabItem: '[role="tab"], [aria-selected], .tab-btn, .subtab',
-    ListItem: '[role="listitem"], li, .course-card',
+    ListItem: '[role="listitem"], [role="option"], li, .course-card',
     MenuItem: '[role="menuitem"]',
+    Combobox: '[role="combobox"], [aria-haspopup="listbox"], select',
+    Option: '[role="option"], option, [role="menuitem"]',
   };
   if (step?.rolePrefer && cands.length > 1) {
     const roleSel = ROLE_PREFER_SELECTORS[step.rolePrefer];
@@ -534,6 +622,25 @@ function pageClickStep(step) {
       reason: "file_dialog_requires_uia",
     };
   }
+
+  if (target.tagName === "OPTION") {
+    const parentSelect = target.closest?.("select");
+    if (parentSelect) {
+      parentSelect.focus?.({ preventScroll: true });
+      target.selected = true;
+      if (target.value !== undefined) parentSelect.value = target.value;
+      parentSelect.dispatchEvent(new Event("input", { bubbles: true }));
+      parentSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      return {
+        ok: true,
+        tagName: target.tagName,
+        text: norm(target.innerText || target.textContent || target.value || "").slice(0, 80),
+      };
+    }
+  }
+
+  target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  target.focus?.({ preventScroll: true });
 
   const rect =
     typeof target.getBoundingClientRect === "function"
@@ -630,9 +737,37 @@ function pageTypeStep(step) {
         push(lbl.innerText || lbl.textContent);
       }
     }
+    const labelledBy = el.getAttribute?.("aria-labelledby");
+    if (labelledBy && typeof document.getElementById === "function") {
+      const refTexts = [];
+      for (const refId of String(labelledBy).split(/\s+/).filter(Boolean)) {
+        const refEl = document.getElementById(refId);
+        if (refEl) {
+          const t = refEl.innerText || refEl.textContent;
+          push(t);
+          if (norm(t)) refTexts.push(norm(t));
+        }
+      }
+      if (refTexts.length > 1) push(refTexts.join(" "));
+    }
     const parentLabel = el.closest?.("label");
     if (parentLabel) {
       push(parentLabel.innerText || parentLabel.textContent);
+    }
+    const GROUP_STOP_TAGS = new Set(["HTML", "BODY", "MAIN", "HEADER", "NAV", "FORM", "DIALOG"]);
+    let anc = el.parentElement;
+    for (let depth = 0; anc && depth < 4; depth += 1, anc = anc.parentElement) {
+      if (GROUP_STOP_TAGS.has(anc.tagName) || anc.getAttribute?.("role") === "dialog") break;
+      const ctrls = Array.from(anc.querySelectorAll?.(INPUT_SELECTOR) || []).filter(isVisible);
+      if (ctrls.length === 1 && ctrls[0] === el) {
+        for (const ch of Array.from(anc.children || [])) {
+          if (ch === el || ch.contains?.(el)) continue;
+          if (ch.getAttribute?.("role") === "listbox") continue;
+          push(ch.innerText || ch.textContent);
+        }
+        break;
+      }
+      if (ctrls.length > 1) break;
     }
     return out;
   };
@@ -778,6 +913,94 @@ function pageReadTextStep(maxChars) {
     .replace(/\n{3,}/g, "\n\n")
     .trim();
   return cleaned.slice(0, maxChars);
+}
+
+function pageReadFieldsStep() {
+  const norm = (v) => String(v || "").replace(/\s+/g, " ").trim();
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0")) {
+      return false;
+    }
+    if (typeof el.getBoundingClientRect === "function") {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+    }
+    return true;
+  };
+  const SEL =
+    'input:not([type="hidden"]):not([type="file"]):not([type="button"]):not([type="submit"]), textarea, select, [role="combobox"], [aria-haspopup="listbox"]';
+  const raw = Array.from(document.querySelectorAll(SEL)).filter(isVisible);
+  const topFields = raw.filter(
+    (el) => !raw.some((outer) => outer !== el && outer.contains?.(el) && (outer.getAttribute?.("role") === "combobox" || outer.getAttribute?.("aria-haspopup") === "listbox")),
+  );
+  const STOP = new Set(["HTML", "BODY", "MAIN", "HEADER", "NAV", "FORM", "DIALOG"]);
+  const getLabel = (el) => {
+    const aria = norm(el.getAttribute?.("aria-label"));
+    if (aria) return aria;
+    if (el.labels && el.labels.length > 0) {
+      const t = norm(el.labels[0].innerText || el.labels[0].textContent);
+      if (t) return t;
+    }
+    const lb = el.getAttribute?.("aria-labelledby");
+    if (lb && typeof document.getElementById === "function") {
+      const t = lb
+        .split(/\s+/)
+        .map((id) => norm(document.getElementById(id)?.innerText || document.getElementById(id)?.textContent))
+        .filter(Boolean)
+        .join(" ");
+      if (t) return t;
+    }
+    let anc = el.parentElement;
+    for (let depth = 0; anc && depth < 4; depth += 1, anc = anc.parentElement) {
+      if (STOP.has(anc.tagName) || anc.getAttribute?.("role") === "dialog") break;
+      const groupRaw = Array.from(anc.querySelectorAll?.(SEL) || []).filter(isVisible);
+      const groupTop = groupRaw.filter((c) => !groupRaw.some((o) => o !== c && o.contains?.(c)));
+      if (groupTop.length === 1 && (groupTop[0] === el || groupTop[0].contains?.(el))) {
+        const parts = [];
+        for (const ch of Array.from(anc.children || [])) {
+          if (ch === el || ch.contains?.(el) || ch.getAttribute?.("role") === "listbox") continue;
+          const t = norm(ch.innerText || ch.textContent);
+          if (t && t !== "清除" && t !== "clear") parts.push(t);
+        }
+        if (parts.length > 0) return parts.join(" ");
+      }
+      if (groupTop.length > 1) break;
+    }
+    return norm(el.getAttribute?.("placeholder") || el.getAttribute?.("name") || el.id || "");
+  };
+
+  return topFields.map((el) => {
+    const role = el.getAttribute?.("role") || el.tagName.toLowerCase();
+    let val = "";
+    if (el.tagName === "SELECT") {
+      const selOpt = el.options?.[el.selectedIndex];
+      val = norm(selOpt?.text || selOpt?.value || el.value || "");
+    } else if (el.tagName === "INPUT" && (el.type === "checkbox" || el.type === "radio")) {
+      val = el.checked ? "checked" : "unchecked";
+    } else if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+      val = norm(el.value);
+    } else {
+      const innerInput = el.querySelector?.("input, textarea");
+      val = norm(
+        (innerInput && innerInput.value) ||
+          el.getAttribute?.("aria-valuetext") ||
+          el.value ||
+          el.innerText ||
+          el.textContent,
+      );
+    }
+    return {
+      role,
+      label: getLabel(el),
+      value: val,
+      placeholder: el.getAttribute?.("placeholder") || null,
+      id: el.id || null,
+      name: el.getAttribute?.("name") || null,
+      disabled: Boolean(el.disabled),
+    };
+  });
 }
 
 export async function executePipeline(req = {}) {
@@ -971,6 +1194,10 @@ export async function executePipeline(req = {}) {
         const text = await runInTab(tabId, pageReadTextStep, [maxChars]);
         const key = s.key || `read_${idx}`;
         reads[key] = typeof text === "string" ? text : "";
+      } else if (action === "read_fields") {
+        const fields = await runInTab(tabId, pageReadFieldsStep, []);
+        const key = s.key || `fields_${idx}`;
+        reads[key] = Array.isArray(fields) ? fields : [];
       } else if (action === "sleep") {
         const ms = Number.isInteger(s.ms) && s.ms >= 0 ? s.ms : 150;
         await sleep(ms);

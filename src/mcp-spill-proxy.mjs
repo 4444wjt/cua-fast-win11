@@ -33,13 +33,14 @@ export const EAGER_TOOL_ORDER = [
 export const RUN_BROWSER_PIPELINE_TOOL = {
   name: "run_browser_pipeline",
   description:
-    "Run Chrome/Edge steps in 1 call via zero-focus extension bridge or Win11 UIA background-first fallback with focus restore.",
+    "Run Chrome/Edge steps in 1 call via zero-focus MV3 bridge or Win11 UIA fallback with focus restore.",
   inputSchema: {
     type: "object",
     required: ["steps"],
     properties: {
       steps: { type: "array", items: { type: "object" } },
       mode: { type: "string", enum: ["auto", "extension", "uia"] },
+      browser: { type: "string", enum: ["chrome", "edge"] },
       urlPattern: { type: "string" },
       tabId: { type: "integer" },
       windowTitle: { type: "string" },
@@ -1155,13 +1156,17 @@ function computePipelineTimeoutMs(steps, explicitTimeoutMs) {
         }
       } else {
         const st = await hub.getStatus();
+        const wantedBrowser = typeof args.browser === "string" ? args.browser.trim().toLowerCase() : "";
         const firstUa = String(st?.extensions?.[0]?.userAgent || "");
-        if (/Edg\//i.test(firstUa)) preferredApp = "msedge";
+        if (wantedBrowser === "edge") preferredApp = "msedge";
+        else if (wantedBrowser === "chrome") preferredApp = "chrome";
+        else if (/Edg\//i.test(firstUa)) preferredApp = "msedge";
         else if (/Chrome\//i.test(firstUa)) preferredApp = "chrome";
 
         if ((st?.connectedExtensions || 0) > 0 || mode === "extension") {
           const extRes = await hub.execPipeline({
             steps: args.steps,
+            browser: wantedBrowser || undefined,
             tabId: args.tabId,
             urlPattern: args.urlPattern,
             windowTitle: args.windowTitle,

@@ -139,6 +139,25 @@ function isOriginAllowedForWs(req, allowTestClient) {
   return false;
 }
 
+function detectBrowserName(ua) {
+  const s = String(ua || "");
+  if (/Edg\//i.test(s)) return "edge";
+  if (/Chrome\//i.test(s)) return "chrome";
+  return "unknown";
+}
+
+function compareSemver(a, b) {
+  const pa = String(a || "0.0.0").split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || "0.0.0").split(".").map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da !== db) return da - db;
+  }
+  return 0;
+}
+
 function isConnRefusedError(err) {
   if (!err) return false;
   if (err.code === "ECONNREFUSED" || err.cause?.code === "ECONNREFUSED") {
@@ -231,15 +250,11 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
   let actualPort = targetPort;
   let closed = false;
 
-  function getLatestHealthyEntry() {
-    const entries = Array.from(sockets);
-    for (let i = entries.length - 1; i >= 0; i--) {
-      const entry = entries[i];
-      if (!entry.closed && !entry.socket.destroyed && entry.socket.writable) {
-        return entry;
-      }
-    }
-    return null;
+  function getHealthyEntries() {
+    const entries = Array.from(sockets).filter(
+      (entry) => !entry.closed && !entry.socket.destroyed && entry.socket.writable,
+    );
+    return entries.reverse().sort((a, b) => compareSemver(b.version, a.version));
   }
 
   function sendWsJson(entry, obj) {
@@ -259,8 +274,7 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
     pending.resolve(value);
   }
 
-  function dispatchRpc(type, payload, timeoutMs, fallbackPayload) {
-    const entry = getLatestHealthyEntry();
+  function dispatchRpcToEntry(entry, type, payload, timeoutMs, fallbackPayload) {
     if (!entry) {
       return Promise.resolve(fallbackPayload("no_extension_connected"));
     }
@@ -289,6 +303,7 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
         extensions.push({
           id: entry.id,
           extensionId: entry.extensionId,
+          browser: detectBrowserName(entry.userAgent),
           userAgent: entry.userAgent,
           version: entry.version,
           connectedAt: entry.connectedAt,
@@ -306,12 +321,36 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
   }
 
   async function listTabs() {
-    return dispatchRpc(
-      "list_tabs",
-      undefined,
-      defaultTimeoutMs,
-      (reason) => ({ ok: false, reason, tabs: [] }),
+    const healthy = getHealthyEntries();
+    if (healthy.length === 0) {
+      return { ok: false, reason: "no_extension_connected", tabs: [] };
+    }
+    const perEntry = await Promise.all(
+      healthy.map(async (entry) => {
+        const res = await dispatchRpcToEntry(
+          entry,
+          "list_tabs",
+          undefined,
+          Math.min(defaultTimeoutMs, 4000),
+          (reason) => ({ ok: false, reason, tabs: [] }),
+        );
+        const browser = detectBrowserName(entry.userAgent);
+        const extensionVersion = entry.version || null;
+        return {
+          ok: Boolean(res?.ok),
+          reason: res?.reason,
+          tabs: Array.isArray(res?.tabs)
+            ? res.tabs.map((t) => ({ ...t, browser, extensionVersion }))
+            : [],
+        };
+      }),
     );
+    const tabs = [];
+    for (const r of perEntry) tabs.push(...r.tabs);
+    const anyOk = perEntry.some((r) => r.ok);
+    return anyOk
+      ? { ok: true, tabs }
+      : { ok: false, reason: perEntry[0]?.reason || "list_tabs_failed", tabs: [] };
   }
 
   async function execPipeline(req = {}) {
@@ -319,19 +358,77 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
       Number.isInteger(req?.timeoutMs) && req.timeoutMs > 0
         ? req.timeoutMs
         : defaultTimeoutMs;
-    return dispatchRpc(
-      "exec_pipeline",
-      req,
-      timeoutMs,
-      (reason) => ({
-        ok: false,
-        fallbackToUia: reason !== "bridge_timeout",
-        reason,
-        completedSteps: 0,
-        steps: [],
-        reads: {},
+    const mkFallback = (reason) => ({
+      ok: false,
+      fallbackToUia: reason !== "bridge_timeout",
+      reason,
+      completedSteps: 0,
+      steps: [],
+      reads: {},
+    });
+    let candidates = getHealthyEntries();
+    if (typeof req?.browser === "string" && req.browser.trim()) {
+      const wantedBrowser = req.browser.trim().toLowerCase();
+      candidates = candidates.filter((e) => detectBrowserName(e.userAgent) === wantedBrowser);
+      if (candidates.length === 0) {
+        return mkFallback("no_extension_connected");
+      }
+    }
+    if (typeof req?.extensionId === "string" && req.extensionId.trim()) {
+      const wantedExt = req.extensionId.trim();
+      candidates = candidates.filter((e) => e.extensionId === wantedExt);
+      if (candidates.length === 0) {
+        return mkFallback("no_extension_connected");
+      }
+    }
+    if (candidates.length === 0) {
+      return mkFallback("no_extension_connected");
+    }
+
+    let lastRes = null;
+    for (let i = 0; i < candidates.length; i += 1) {
+      const entry = candidates[i];
+      const res = await dispatchRpcToEntry(entry, "exec_pipeline", req, timeoutMs, mkFallback);
+      lastRes = res;
+      if (res?.ok) return res;
+      const reasonStr = String(res?.reason || "");
+      const tabNotInBrowser =
+        Number.isInteger(req?.tabId) &&
+        /no tab with id|tab_resolution_failed|tab_not_found/i.test(reasonStr);
+      if (!tabNotInBrowser) return res;
+    }
+    return lastRes || mkFallback("no_extension_connected");
+  }
+
+  async function reloadExtensions() {
+    const healthy = getHealthyEntries();
+    if (healthy.length === 0) {
+      return { ok: false, reloading: false, reloaded: 0, reason: "no_extension_connected", results: [] };
+    }
+    const results = await Promise.all(
+      healthy.map(async (entry) => {
+        const res = await dispatchRpcToEntry(
+          entry,
+          "reload_extension",
+          undefined,
+          1500,
+          (reason) => ({ ok: false, reason }),
+        );
+        return {
+          extensionId: entry.extensionId,
+          browser: detectBrowserName(entry.userAgent),
+          version: entry.version,
+          ...res,
+        };
       }),
     );
+    const reloaded = results.filter((r) => r.ok).length;
+    return {
+      ok: reloaded > 0,
+      reloading: reloaded > 0,
+      reloaded,
+      results,
+    };
   }
 
   const server = http.createServer(async (req, res) => {
@@ -369,6 +466,11 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
         const statusCode = err?.statusCode || 400;
         sendJson(res, statusCode, { ok: false, error: err?.message || "bad_request" });
       }
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/reload") {
+      sendJson(res, 200, await reloadExtensions());
       return;
     }
 
@@ -650,6 +752,7 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
       getStatus,
       listTabs,
       execPipeline,
+      reloadExtensions,
       async close() {
         if (closed) return;
         closed = true;
@@ -732,6 +835,20 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
             timeoutMs: reqTimeout + 2000,
           }),
         (leader) => leader.execPipeline(req),
+      );
+    },
+    async reloadExtensions() {
+      if (promotedLeader) return promotedLeader.reloadExtensions();
+      return callWithAutoPromote(
+        () =>
+          peerHttpRequest({
+            port: targetPort,
+            secret,
+            method: "POST",
+            apiPath: "/api/reload",
+            timeoutMs: 6000,
+          }),
+        (leader) => leader.reloadExtensions(),
       );
     },
     async close() {

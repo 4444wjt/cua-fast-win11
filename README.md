@@ -9,17 +9,18 @@ Built for **Google Antigravity** on **Windows 11** (and compatible with standard
 | Path | Role |
 |---|---|
 | [`install.ps1`](./install.ps1) | Windows 11 PowerShell installer & MCP config generator |
-| [`mcp_config.template.json`](./mcp_config.template.json) · [`plugin.json`](./plugin.json) | Google Antigravity plugin manifest (`6` eager + `58` lazy tools) & MCP template (`--grant existing-profile`) |
-| [`src/mcp-spill-proxy.mjs`](./src/mcp-spill-proxy.mjs) | Dual-engine router (`run_browser_pipeline`), Top-6 eager schema (`8,678 B`), `>8.5 KB` spill proxy |
-| [`src/bg-bridge-hub.mjs`](./src/bg-bridge-hub.mjs) | Authenticated `127.0.0.1:17321` HTTP + RFC-6455 WS hub (leader/peer auto-promotion) |
+| [`mcp_config.template.json`](./mcp_config.template.json) · [`plugin.json`](./plugin.json) | Google Antigravity plugin manifest (`6` eager + `58` lazy tools) & MCP template (`--no-overlay --grant existing-profile`) |
+| [`rules/AGENTS.md`](./rules/AGENTS.md) | Windows 11 Antigravity dual-engine routing, spill hygiene & CDP zero-popup guard rules |
+| [`src/mcp-spill-proxy.mjs`](./src/mcp-spill-proxy.mjs) | Dual-engine router (`run_browser_pipeline`), Top-6 eager schema dieting, `>8.5 KB` spill proxy |
+| [`src/bg-bridge-hub.mjs`](./src/bg-bridge-hub.mjs) | Authenticated `127.0.0.1:17321` HTTP + RFC-6455 WS hub (multi-browser/profile `browser` + `tabId` failover, `/api/reload`) |
 | [`src/win32-guard.mjs`](./src/win32-guard.mjs) | Win32 `AttachThreadInput` unocclusion, exact `HWND` focus restore, `Shell_TrayWnd` `0x88` guard |
-| [`src/contracts.mjs`](./src/contracts.mjs) | 10-verb `STEP_ACTIONS` schema & `%LOCALAPPDATA%` secret management |
-| [`extension/`](./extension/manifest.json) | Silent MV3 bridge (**Engine A**): `0-popup` DOM pipeline, sleeping-tab wakeup, `reload_extension` |
+| [`src/contracts.mjs`](./src/contracts.mjs) | 11-verb `STEP_ACTIONS` schema & `%LOCALAPPDATA%` secret management |
+| [`extension/`](./extension/manifest.json) | Silent MV3 bridge (**Engine A**): `0-popup` DOM pipeline, `read_fields`, Combobox/OAuth resolution, `reload_extension` |
 | [`skills/fast-web-ui-click/`](./skills/fast-web-ui-click/SKILL.md) | Antigravity Skill, `isPureIcon` / `exactOut` resolver, script linter, and 1-call codegen (`fast_click_helper.mjs`) |
-| [`docs/TEST_SPECIFICATION.md`](./docs/TEST_SPECIFICATION.md) | 4-tier QA pyramid, 5 Win11 invariants (`INV-*`), and sanitized 14-bug regression ledger |
-| [`tests/`](./tests/run_suite.mjs) | 39-case L1–L3 QA runner (`run_suite.mjs --json`) & interactive desktop E2E (`live_win11_e2e.mjs`) |
+| [`docs/TEST_SPECIFICATION.md`](./docs/TEST_SPECIFICATION.md) | 4-tier QA pyramid, 5 Win11 invariants (`INV-*`), and sanitized 18-bug regression ledger |
+| [`tests/`](./tests/run_suite.mjs) | 40-case L1–L3 QA runner (`run_suite.mjs --json`) & interactive desktop E2E (`live_win11_e2e.mjs`) |
 | [`bench/`](./bench/spa-portal.html) | Deterministic `127.0.0.1:18924` SPA benchmark portal & verified JSON telemetry |
-| [`scripts/`](./scripts/setup-extension.mjs) | Local bridge secret provisioner (`setup-extension.mjs`) & privacy/Win11 audit (`sanitize_audit.mjs`) |
+| [`scripts/`](./scripts/setup-extension.mjs) | Loopback secret setup (`setup-extension.mjs`), standalone hub (`run-bridge-hub.mjs`), and privacy/Win11 audit (`sanitize_audit.mjs`) |
 | [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) | Windows CI matrix (`windows-latest`, Node 20 & 22) |
 | [`CHANGELOG.md`](./CHANGELOG.md) · [`CONTRIBUTING.md`](./CONTRIBUTING.md) · [`SECURITY.md`](./SECURITY.md) | SemVer releases, PR gates (`npm test`), and `127.0.0.1` security model |
 
@@ -56,9 +57,9 @@ Run multi-step workflows in a single tool call:
 }
 ```
 
-- **10 Pipeline Verbs**: `open_url` (`newTab`), `switch_tab`, `click` (`rolePrefer`, `allowMultiple`), `type` (`pressEnter`), `press_key`, `wait_text`, `read_text`, `sleep`, `close_tab` (`urlPattern`), `native_uia`.
+- **11 Pipeline Verbs**: `open_url` (`newTab`), `switch_tab`, `click` (`rolePrefer`, `allowMultiple`), `type` (`pressEnter`), `press_key`, `wait_text`, `read_text`, `read_fields`, `sleep`, `close_tab` (`urlPattern`), `native_uia`. Optional `browser` (`"chrome"` | `"edge"`) + `tabId` route deterministically across multiple browsers and Chrome profiles.
 - **Popup Boundary**:
-  - **Engine A (`mode="extension"` / default `auto` on `http(s)://`)**: **0 popups, 0 focus steal** (runs with browser minimized or occluded).
+  - **Engine A (`mode="extension"` / default `auto` on `http(s)://`)**: **0 popups, 0 focus steal** (runs with browser minimized or occluded; avoids Chrome 144+ CDP `--autoConnect` approval modals).
   - **Engine B (`mode="uia"` or fallback on `<input type="file">`, `edge://`, `chrome://`)**: brief Win32 unocclusion only when UIA/OS dialog access is required, restoring exact caller `HWND` focus and taskbar topmost (`0x88`).
 
 ## Architecture
@@ -90,9 +91,10 @@ Why this speedup holds inside **Google Antigravity**:
 ## Verification & License
 
 ```powershell
-npm test           # 39-case L1-L3 QA suite (fast_click_helper, bridge hub, router/spill, sanitize)
+npm test           # 40-case L1-L3 QA suite (fast_click_helper, bridge hub, router/spill, sanitize)
 npm run test:json  # Machine-readable JSON QA report
 npm run test:e2e   # Interactive Windows 11 desktop & Chromium E2E
+npm run hub        # Start standalone 127.0.0.1:17321 persistent MV3 bridge daemon
 npm run bench:server # Start deterministic SPA portal on http://127.0.0.1:18924/
 npm run audit      # Privacy, zero-binary, and Windows 11-only compliance check
 ```

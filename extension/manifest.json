@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "cua-fast-win11 Background Bridge",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Zero-banner background 1-call DOM pipeline bridge for Windows 11.",
   "permissions": [
     "scripting",

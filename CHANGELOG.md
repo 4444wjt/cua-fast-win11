@@ -2,6 +2,20 @@
 
 All notable changes to `cua-fast-win11` are documented in this file.
 
+## [1.0.4] - 2026-12-08
+
+### Added
+- `read_fields` 11th pipeline action in Engine A (`extension/background.js`) and `STEP_ACTIONS` (`src/contracts.mjs`) returning structured labels, values, IDs, `checked` states, and `disabled` states.
+- Concurrent multi-browser and multi-profile bridge support in `src/bg-bridge-hub.mjs` & `src/mcp-spill-proxy.mjs`: `browser` (`"chrome"` | `"edge"`) selector, aggregated `GET /api/tabs`, SemVer extension priority, and parallel `POST /api/reload`.
+- Portable persistent loopback hub launcher (`scripts/run-bridge-hub.mjs`, `npm run hub`) and Antigravity Windows 11 routing rules (`rules/AGENTS.md`), plus `--no-overlay --grant existing-profile` alignment in `plugin.json`, `mcp_config.template.json`, and `install.ps1`.
+- 40-case L1–L3 automated QA gate (`TC-L2-09` in `tests/run_suite.mjs`) and Chrome/Edge unattended zero-popup routing guidance (`skills/fast-web-ui-click/SKILL.md`).
+
+### Fixed
+- `BUG-15`: React/Radix ARIA `[role="combobox"]`, `[role="option"]`, `[aria-haspopup="listbox"]`, native `<select>`/`<option>`, and single-field sibling-label resolution in `pageClickStep` / `pageTypeStep`.
+- `BUG-16`: Multi-browser extension aggregation, extension SemVer ordering (`compareSemver`), and `browser` + `tabId` failover across connected browser instances.
+- `BUG-17`: Google OAuth account-row links (`[role="link"]`, `[data-identifier]`, `[data-email]`, `[tabindex="0"]`), checkboxes/radios (`input[type="checkbox"]`, `input[type="radio"]`), and Pass 3 computed `cursor: pointer` fallback.
+- `BUG-18`: Explicit `req.tabId` missing from a Chrome profile now throws `tab_not_found:<id>` in `resolveTargetTabId` instead of silently falling back to another open tab in the wrong profile.
+
 ## [1.0.3] - 2026-12-08
 
 ### Added

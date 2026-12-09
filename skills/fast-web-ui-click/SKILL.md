@@ -35,7 +35,7 @@ Never keep a clear click task spinning inside Plan Mode or multi-turn reasoning 
 | Scenario | Fastest Zero-Loss Route / Model | Why It Stays Accurate & Fast |
 |---|---|---|
 | Live Chrome/Edge with extension bridge connected | **1-call `run_browser_pipeline` (`mode: "auto"`)** | Zero focus theft, DOM-exact selectors, ~10–150 ms per pipeline |
-| Built-in webview tab | `invoke_subagent(TypeName: "browser", Model: "flash")` → reuse via `send_message` | Uses `flash` (~1–2 s TTFT) with DOM refs |
+| External Chrome/Edge (`http(s)://`, unattended) | **1-call `run_browser_pipeline` (`mode: "auto"`)**; avoid `TypeName: "browser"` / CDP `--autoConnect` | Avoids Chrome 144+ `"Allow remote debugging?"` modal popup; uses silent Engine A or pre-authorized `--grant existing-profile` Engine B |
 | External Chrome/Edge or Win11 GUI (`1` step, UIA token resolvable, parent ctx `<= 40K`) | **Direct 1-call `run_browser_pipeline` or `run_script` (`fastExt.clickSmart`)** | 0 subagent spawn hop and 0 `.png` reads into main context |
 | External browser / GUI pure-UIA multi-step pipeline (`2–6` steps, `0` screenshots, parent ctx `<= 80K`) | **Direct 1-call `run_browser_pipeline` or `fastExt.runPipeline` (`--emit-pipeline`)** | Background-first clicks + `/* @unocclude:<hwnd> */` + auto focus restore |
 | External browser / GUI needing `.png` pixel coordinates, `> 6` turns, or parent ctx `> 80K` | `define_subagent` (`fast-click-runner`) + **`Model: "flash"`** (reuse via `send_message`) | Keeps PNG screenshots isolated inside subagent |

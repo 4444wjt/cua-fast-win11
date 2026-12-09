@@ -463,6 +463,14 @@ async function runTests() {
               },
             }),
           );
+        } else if (msg.type === "reload_extension") {
+          mockExt.sendText(
+            JSON.stringify({
+              id: msg.id,
+              type: "result",
+              payload: { ok: true, reloading: true },
+            }),
+          );
         }
       });
 
@@ -494,6 +502,16 @@ async function runTests() {
       assert.equal(fileHandoffRes.ok, false);
       assert.equal(fileHandoffRes.fallbackToUia, true);
       assert.equal(fileHandoffRes.reason, "file_dialog_requires_uia");
+
+      const reloadHttp = await httpProbe({
+        port: hub.port,
+        method: "POST",
+        apiPath: "/api/reload",
+        headers: { Authorization: `Bearer ${hub.secret}` },
+      });
+      assert.equal(reloadHttp.statusCode, 200);
+      assert.equal(reloadHttp.json.ok, true);
+      assert.equal(reloadHttp.json.reloading, true);
 
       // 7. Peer mode (EADDRINUSE) & auto-promotion after leader closes
       const peer = await ensureBridgeHub({
@@ -662,12 +680,25 @@ async function testBackgroundPipelineDirect() {
             );
           }
           if (p === 'input[type="file"]') return this.tagName === "INPUT" && this.type === "file";
+          if (p === 'input[type="checkbox"]') return this.tagName === "INPUT" && this.type === "checkbox";
+          if (p === 'input[type="radio"]') return this.tagName === "INPUT" && this.type === "radio";
           if (p === 'input[type="button"]') return this.tagName === "INPUT" && this.type === "button";
           if (p === 'input[type="submit"]') return this.tagName === "INPUT" && this.type === "submit";
           if (p === '[role="button"]') return this.attributes.role === "button";
           if (p === '[role="tab"]') return this.attributes.role === "tab";
           if (p === '[role="listitem"]') return this.attributes.role === "listitem";
           if (p === '[role="menuitem"]') return this.attributes.role === "menuitem";
+          if (p === '[role="combobox"]') return this.attributes.role === "combobox";
+          if (p === '[role="option"]') return this.attributes.role === "option";
+          if (p === '[role="listbox"]') return this.attributes.role === "listbox";
+          if (p === '[role="radio"]') return this.attributes.role === "radio";
+          if (p === '[role="checkbox"]') return this.attributes.role === "checkbox";
+          if (p === '[role="link"]') return this.attributes.role === "link";
+          if (p === '[aria-haspopup="listbox"]') return this.attributes["aria-haspopup"] === "listbox";
+          if (p === '[data-identifier]') return Boolean(this.attributes["data-identifier"]);
+          if (p === '[tabindex="0"]') return this.attributes.tabindex === "0";
+          if (p === "select") return this.tagName === "SELECT";
+          if (p === "option") return this.tagName === "OPTION";
           if (p === "[onclick]") return Boolean(this.attributes.onclick);
           if (p === "[aria-selected]") return Boolean(this.attributes["aria-selected"]);
           if (p.startsWith(".")) return classes.includes(p.slice(1));
@@ -853,6 +884,9 @@ async function testBackgroundPipelineDirect() {
         return [{ id: 77, windowId: 1, url: "https://example.local/home", title: "Home", status: "complete" }];
       },
       async get(id) {
+        if (id === 999999) {
+          throw new Error(`No tab with id: ${id}`);
+        }
         return { id, windowId: 1, url: "https://example.local/home", title: "Home", status: "complete" };
       },
       async update(id, props) {
@@ -976,6 +1010,79 @@ async function testBackgroundPipelineDirect() {
     assert.deepEqual(wsReplies, [{ id: "rel-1", type: "result", payload: { ok: true, reloading: true } }]);
     await new Promise((r) => setTimeout(r, 70));
     assert.equal(runtimeReloadCount, 1);
+
+    // 9. Regression check for BUG-15: sibling-label type, [role="combobox"] + [role="option"], and read_fields
+    let comboVal = "Select option";
+    const sibLabel = makeEl({ tagName: "div", id: "sib-name-label", text: "Display Name *" });
+    const sibInput = makeEl({ tagName: "input", id: "sib-name-input", type: "text" });
+    const sibFieldGroup = makeEl({ tagName: "div", id: "sib-field-group", children: [sibLabel, sibInput] });
+
+    const comboLabel = makeEl({ tagName: "div", id: "combo-q-label", text: "Primary Track *" });
+    const comboOpt = makeEl({ tagName: "div", id: "combo-opt-agents", role: "option", text: "AI Agents" });
+    const comboBox = makeEl({ tagName: "div", id: "combo-trigger", role: "combobox", text: "Select option" });
+    comboBox.click = () => {
+      clickedTargets.push("combo-trigger");
+      allElements.push(comboOpt);
+    };
+    comboOpt.click = () => {
+      clickedTargets.push("combo-opt-agents");
+      comboVal = "AI Agents";
+      comboBox.innerText = comboVal;
+      comboBox.textContent = comboVal;
+    };
+    const comboFieldGroup = makeEl({ tagName: "div", id: "combo-field-group", children: [comboLabel, comboBox] });
+    allElements.push(sibFieldGroup, sibLabel, sibInput, comboFieldGroup, comboLabel, comboBox);
+
+    const bug15Res = await executePipeline({
+      steps: [
+        { action: "type", query: "Display Name", text: "ZeroFocus Builder" },
+        { action: "click", query: "Primary Track", rolePrefer: "Combobox" },
+        { action: "click", query: "AI Agents", rolePrefer: "Option" },
+        { action: "read_fields", key: "modalFields" },
+      ],
+    });
+    assert.equal(bug15Res.ok, true, `BUG-15 regression failed: ${JSON.stringify(bug15Res)}`);
+    assert.equal(sibInput.value, "ZeroFocus Builder");
+    assert.equal(comboVal, "AI Agents");
+    const rf = bug15Res.reads.modalFields || [];
+    assert.ok(rf.some((f) => f.label.includes("Display Name") && f.value === "ZeroFocus Builder"));
+    assert.ok(rf.some((f) => f.label.includes("Primary Track") && f.value === "AI Agents"));
+
+    // 10. Regression check for BUG-17: [role="link"] + data-identifier OAuth row click + checkbox state
+    const oauthRow = makeEl({ tagName: "div", id: "oauth-wjt", role: "link", text: "Test Builder" });
+    oauthRow.attributes["data-identifier"] = "oauth-account-01";
+    const consentCb = makeEl({ tagName: "input", id: "consent-cb", type: "checkbox", name: "consent", value: "on" });
+    consentCb.checked = false;
+    consentCb.disabled = false;
+    consentCb.click = () => {
+      clickedTargets.push("consent-cb");
+      consentCb.checked = !consentCb.checked;
+    };
+    const consentLbl = makeEl({ tagName: "label", id: "consent-lbl", text: "Agree consent", children: [consentCb] });
+    allElements.push(oauthRow, consentLbl, consentCb);
+
+    const bug17Before = await executePipeline({
+      steps: [
+        { action: "click", query: "oauth-account-01" },
+        { action: "read_fields", key: "before" },
+        { action: "click", query: "consent-cb" },
+        { action: "read_fields", key: "after" },
+      ],
+    });
+    assert.equal(bug17Before.ok, true, `BUG-17 regression failed: ${JSON.stringify(bug17Before)}`);
+    assert.ok(clickedTargets.includes("oauth-wjt"));
+    assert.equal(bug17Before.reads.before.find((f) => f.id === "consent-cb")?.value, "unchecked");
+    assert.equal(bug17Before.reads.after.find((f) => f.id === "consent-cb")?.value, "checked");
+    assert.equal(bug17Before.reads.after.find((f) => f.id === "consent-cb")?.disabled, false);
+    assert.equal(windowUpdateCalls.length, 0, "Zero-Focus rule violated during BUG-17 test");
+
+    // 11. Regression check for BUG-18: explicit req.tabId missing from this profile must throw tab_not_found
+    const bug18Res = await executePipeline({
+      tabId: 999999,
+      steps: [{ action: "read_text" }],
+    });
+    assert.equal(bug18Res.ok, false);
+    assert.equal(bug18Res.reason, "tab_not_found:999999");
   } finally {
     delete globalThis.chrome;
     delete globalThis.document;

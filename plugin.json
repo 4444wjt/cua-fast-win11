@@ -1,7 +1,7 @@
 {
   "name": "cua-fast-win11",
   "displayName": "Cua Fast Win11",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Built for Google Antigravity on Windows 11: dual-engine browser and UIA automation MCP bridging a silent MV3 browser extension with cua-driver --no-overlay, 1-call run_browser_pipeline, and >8.5 KB spill protection.",
   "license": "MIT",
   "keywords": [
@@ -23,7 +23,10 @@
     "cua-fast-win11": {
       "command": "node",
       "args": [
-        "${PLUGIN_ROOT}/src/mcp-spill-proxy.mjs"
+        "${PLUGIN_ROOT}/src/mcp-spill-proxy.mjs",
+        "--no-overlay",
+        "--grant",
+        "existing-profile"
       ],
       "tools": {
         "run_browser_pipeline": { "eager": true },

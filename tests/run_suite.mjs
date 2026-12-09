@@ -82,7 +82,7 @@ function runTierL2() {
   );
 
   cases.push(
-    runCase("TC-L2-02", "L2", "STEP_ACTIONS contains all 10 pipeline verbs", () => {
+    runCase("TC-L2-02", "L2", "STEP_ACTIONS contains all 11 pipeline verbs", () => {
       const expected = [
         "open_url",
         "switch_tab",
@@ -91,6 +91,7 @@ function runTierL2() {
         "press_key",
         "wait_text",
         "read_text",
+        "read_fields",
         "sleep",
         "close_tab",
         "native_uia",
@@ -125,6 +126,28 @@ function runTierL2() {
       assert.ok(bg.includes('msg.type === "reload_extension"'), "Missing silent WS extension reload handler");
       return "all SW lifecycle guards present";
     }),
+  );
+
+  cases.push(
+    runCase(
+      "TC-L2-09",
+      "L2",
+      "Background Engine A and hub support ARIA combobox/option, read_fields, multi-profile tabId failover, OAuth/pointer clicks, and /api/reload",
+      () => {
+        const bg = readRepoFile("extension/background.js");
+        const hub = readRepoFile("src/bg-bridge-hub.mjs");
+        assert.ok(bg.includes("Combobox:") && bg.includes("Option:"), "Missing Combobox/Option rolePrefer selectors");
+        assert.ok(bg.includes("pageReadFieldsStep") && bg.includes('action === "read_fields"'), "Missing read_fields step");
+        assert.ok(bg.includes("data-identifier") && bg.includes('"pointer"'), "Missing OAuth/pointer click guards (BUG-17)");
+        assert.ok(bg.includes("tab_not_found:"), "Missing explicit req.tabId failover throw (BUG-18)");
+        assert.ok(
+          hub.includes("detectBrowserName") && hub.includes("compareSemver"),
+          "Missing multi-browser SemVer selection (BUG-16)",
+        );
+        assert.ok(hub.includes("/api/reload") && hub.includes("reloadExtensions"), "Missing /api/reload endpoint");
+        return "BUG-15..18 combobox + read_fields + multi-profile failover + /api/reload verified";
+      },
+    ),
   );
 
   cases.push(
@@ -230,9 +253,14 @@ function runTierL3() {
         true,
         "mcp_config.template.json missing eager run_browser_pipeline",
       );
+      assert.ok(pluginSrv?.args?.includes("--no-overlay"), "plugin.json missing --no-overlay");
+      assert.ok(pluginSrv?.args?.includes("--grant"), "plugin.json missing --grant");
+      assert.ok(pluginSrv?.args?.includes("existing-profile"), "plugin.json missing existing-profile");
+      assert.ok(tplSrv?.args?.includes("--no-overlay"), "template missing --no-overlay");
       assert.ok(tplSrv?.args?.includes("--grant"), "template missing --grant");
       assert.ok(tplSrv?.args?.includes("existing-profile"), "template missing existing-profile");
       assert.ok(installPs1.includes("run_browser_pipeline"), "install.ps1 missing run_browser_pipeline eager entry");
+      assert.ok(installPs1.includes("--no-overlay"), "install.ps1 missing --no-overlay");
       assert.ok(installPs1.includes("existing-profile"), "install.ps1 missing existing-profile grant arg");
       return "plugin.json + template + install.ps1 in parity";
     }),
