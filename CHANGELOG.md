@@ -2,6 +2,21 @@
 
 All notable changes to `cua-fast-win11` are documented in this file.
 
+## [2.0.0] - 2026-12-10
+
+### Added
+- 12th pipeline verb `upload_file` (`4 MB` chunked `/api/staged-file` -> `DataTransfer` zero-dialog background upload for `0 B..500 MB+` files).
+- Single-pass `O(N)` TypedArray DOM/open-ShadowRoot indexer (`buildDomIndex`, `181.9x–209.6x` DOM candidate indexing speedup on 3,000-node trees) and `pageExecBatch` 1-IPC main-frame step fusion with `MessageChannel` zero-clamp `yieldMacrotask()` (`66 ms` median warm 7-step SPA pipeline) and `triggeredDocNav` navigation segmentation.
+- Schema & startup diet flags: `--browser-only` (`625 B`, 1-tool strict JSON Schema subset for DSH `cua_browser`), `--compact` (`3,429 B`, Top-6 eager schema), and `--lazy-child` (`0` `cua-driver.exe` spawns until Engine B UIA is invoked).
+- Native C# 5.0 persistent Win32 named-pipe guard daemon (`src/win32-guard.cs` -> `%LOCALAPPDATA%\cua-fast-win11\bin\cua-win32-guard-v1.exe`, `0.26–3.5 ms` warm probe vs `~950 ms` cold PowerShell) with `GetCursorPos`/`SetCursorPos` and caller `HWND` auto-restore.
+- Atomic 7-client config, skill, and rule synchronizer (`scripts/sync_clients.mjs`, `npm run sync` / `npm run sync:apply` covering Antigravity, `.agents`, DSH, WorkBuddy `§10.6`, Claude Code, Codex, and OpenCode with timestamped `%LOCALAPPDATA%\cua-fast-win11\client-backups\`).
+- `43`-case L1–L3 QA suite (`TC-L2-10`..`TC-L2-12`, `tests/test_properties_and_bench.mjs` seeded invariants `I1`–`I4`).
+
+### Fixed
+- Installer examples enable lazy startup, and the Codex example uses the compact tool schema.
+- The npm package lists the public extension files explicitly, keeping generated bridge credentials out of the package.
+- MCP `protocolVersion` negotiation (`"2026-07-28" -> "2025-11-25"`), eager-mode crash-respawn handshake, deferred `prepareChildDispatch`, slice-safe `unoccludeHwndSync` retry on `chromium_occluded_no_dom` / `foreground_unavailable`, HTML5 lowercase `<svg>` skip, outermost `ownerCombo` & root-scoped `<label for>` parity across single/batch `read_fields`, `LocalMutexSecurity` + watchdog arbitration in `win32-guard.cs`, and `EBUSY` / post-write safety in `win32-guard.mjs`.
+
 ## [1.0.4] - 2026-12-08
 
 ### Added

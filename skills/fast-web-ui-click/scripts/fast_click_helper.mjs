@@ -30,6 +30,18 @@ const CONTAINER_NO_WALK_ROLES = new Set([
   "ScrollBar",
 ]);
 
+const RE_TREE_NODE_LINE = /^(\s*)-\s+(?:\[(\d+)\]\s+)?([A-Za-z][A-Za-z0-9_]*)(?:\s+"(.*?)"(?=\s+\[|$))?(.*)$/;
+const RE_TAIL_ACTIONS = /actions=\[([^\]]*)\]/;
+const RE_TAIL_ID = /\bid=([^\s\]]+)/;
+const RE_TAIL_HELP = /\bhelp="([^"]*)"/;
+const RE_TAIL_VALUE = /\bvalue="([^"]*)"/;
+const RE_TAIL_SELECTED = /\bselected=true\b/;
+const RE_HTTP_URL = /^https?:\/\//i;
+const RE_ROW_INDEX = /\[(\d+)\]/;
+const RE_OMNIBOX_EDIT = /\bEdit\s+"[^"]*(?:Address and search bar|地址和搜索栏|Address)[^"]*"/i;
+const RE_TAB_ITEM = /\bTabItem\b/;
+const RE_TAB_ITEM_LABEL = /TabItem\s+"(.*?)"(?:\s+\[|$)/;
+
 function isOmniboxNode(node) {
   if (!node) return false;
   return node.id === "view_1012" || node.id === "view_1017";
@@ -164,19 +176,19 @@ function parseTreeNodes(treeMarkdown) {
   const stack = [];
 
   for (const rawLine of lines) {
-    const m = rawLine.match(/^(\s*)-\s+(?:\[(\d+)\]\s+)?([A-Za-z][A-Za-z0-9_]*)(?:\s+"(.*?)"(?=\s+\[|$))?(.*)$/);
+    const m = rawLine.match(RE_TREE_NODE_LINE);
     if (!m) continue;
     const indent = m[1].length;
     const rowIndex = m[2] !== undefined ? Number(m[2]) : null;
     const role = m[3];
     const label = m[4] !== undefined ? m[4] : null;
     const tail = m[5] || "";
-    const am = tail.match(/actions=\[([^\]]*)\]/);
-    const idm = tail.match(/\bid=([^\s\]]+)/);
-    const hm = tail.match(/\bhelp="([^"]*)"/);
-    const vm = tail.match(/\bvalue="([^"]*)"/);
+    const am = tail.match(RE_TAIL_ACTIONS);
+    const idm = tail.match(RE_TAIL_ID);
+    const hm = tail.match(RE_TAIL_HELP);
+    const vm = tail.match(RE_TAIL_VALUE);
     const value = vm ? vm[1] : null;
-    const href = value && /^https?:\/\//i.test(value) ? value : null;
+    const href = value && RE_HTTP_URL.test(value) ? value : null;
 
     while (stack.length > 0 && stack[stack.length - 1].indent >= indent) {
       stack.pop();
@@ -194,7 +206,7 @@ function parseTreeNodes(treeMarkdown) {
       value,
       href,
       actions: am ? am[1].split(",").map((s) => s.trim()).filter(Boolean) : [],
-      selected: /\bselected=true\b/.test(tail),
+      selected: RE_TAIL_SELECTED.test(tail),
       line: rawLine,
       children: [],
     };
@@ -222,11 +234,11 @@ function isClickableNode(node) {
 function collectClickableDescendants(nodes, rootNode) {
   const out = [];
   const q = [...rootNode.children];
-  while (q.length > 0) {
-    const cur = nodes[q.shift()];
+  for (let qi = 0; qi < q.length; qi++) {
+    const cur = nodes[q[qi]];
     if (!cur) continue;
     if (isClickableNode(cur)) out.push(cur);
-    for (const c of cur.children) q.push(c);
+    for (let ci = 0; ci < cur.children.length; ci++) q.push(cur.children[ci]);
   }
   return out;
 }
@@ -258,13 +270,13 @@ export function snapInfoFromTree(snapshotId, treeMarkdown, uiTreeRevision = 0) {
 
   for (const line of String(treeMarkdown || "").split(/\r?\n/)) {
     if (line.includes("id=view_1012") || line.includes("id=view_1017")) {
-      const mv = line.match(/\bvalue="([^"]*)"/);
-      const mr = line.match(/\[(\d+)\]/);
+      const mv = line.match(RE_TAIL_VALUE);
+      const mr = line.match(RE_ROW_INDEX);
       if (mv) addr = mv[1];
       if (mr) addrToken = `${snapshotId}:${mr[1]}`;
-    } else if (!addrToken && /\bEdit\s+"[^"]*(?:Address and search bar|地址和搜索栏|Address)[^"]*"/i.test(line)) {
-      const mv = line.match(/\bvalue="([^"]*)"/);
-      const mr = line.match(/\[(\d+)\]/);
+    } else if (!addrToken && RE_OMNIBOX_EDIT.test(line)) {
+      const mv = line.match(RE_TAIL_VALUE);
+      const mr = line.match(RE_ROW_INDEX);
       if (mv && addr === null) addr = mv[1];
       if (mr) addrToken = `${snapshotId}:${mr[1]}`;
     }
@@ -272,14 +284,14 @@ export function snapInfoFromTree(snapshotId, treeMarkdown, uiTreeRevision = 0) {
       seenDoc = true;
       hasRootDoc = true;
       if (!docUrl) {
-        const mv = line.match(/\bvalue="([^"]*)"/);
+        const mv = line.match(RE_TAIL_VALUE);
         if (mv) docUrl = mv[1];
       }
     }
-    if ((line.includes("TabItem") && line.includes("id=view_20")) || (!seenDoc && /\bTabItem\b/.test(line))) {
+    if ((line.includes("TabItem") && line.includes("id=view_20")) || (!seenDoc && RE_TAB_ITEM.test(line))) {
       tabCount++;
-      if (/\bselected=true\b/.test(line)) {
-        const mt = line.match(/TabItem\s+"(.*?)"(?:\s+\[|$)/);
+      if (RE_TAIL_SELECTED.test(line)) {
+        const mt = line.match(RE_TAB_ITEM_LABEL);
         if (mt) selectedTab = mt[1];
       }
     }

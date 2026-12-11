@@ -9,11 +9,11 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import { loadOrCreateBridgeSecret } from "../src/contracts.mjs";
 import { probeDesktopStateSync } from "../src/win32-guard.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -22,10 +22,25 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 
 const PORTAL_PORT = 18924;
 const PORTAL_URL = `http://127.0.0.1:${PORTAL_PORT}/`;
-const BRIDGE_PORT = 17321;
 const OUT_PATH = path.join(REPO_ROOT, "bench", "VERIFIED_DUAL_ENGINE_E2E.json");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => {
+        if (err) reject(err);
+        else resolve(port);
+      });
+    });
+  });
+}
 
 function findChromiumExe() {
   const localAppData =
@@ -166,17 +181,25 @@ async function run() {
   let portalProc = null;
   let mcpClient = null;
   let chromeProc = null;
-  const tempUserDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cua-fast-live-e2e-"));
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cua-fast-live-e2e-"));
+  const tempUserDataDir = path.join(tempRoot, "profile");
+  const tempStateDir = path.join(tempRoot, "state");
+  const tempExtDir = path.join(tempRoot, "extension");
+  fs.mkdirSync(tempUserDataDir, { recursive: true });
+  fs.mkdirSync(tempStateDir, { recursive: true });
+  fs.mkdirSync(tempExtDir, { recursive: true });
+  fs.copyFileSync(
+    path.join(REPO_ROOT, "extension", "manifest.json"),
+    path.join(tempExtDir, "manifest.json"),
+  );
+  fs.copyFileSync(
+    path.join(REPO_ROOT, "extension", "background.js"),
+    path.join(tempExtDir, "background.js"),
+  );
 
   try {
-    // 1. Provision extension bridge-config.json cleanly via setup-extension.mjs
-    const setupRes = spawnSync("node", [path.join(REPO_ROOT, "scripts", "setup-extension.mjs")], {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-      windowsHide: true,
-    });
-    assert.equal(setupRes.status, 0, `setup-extension failed: ${setupRes.stderr}`);
-    const { secret } = loadOrCreateBridgeSecret();
+    // 1. Allocate isolated ephemeral loopback bridge port (never touch live 17321 or repo bridge-config.json)
+    const bridgePort = await getFreePort();
 
     // 2. Start portal_server.mjs on 127.0.0.1:18924
     portalProc = spawn("node", [path.join(REPO_ROOT, "bench", "portal_server.mjs"), "--port", String(PORTAL_PORT)], {
@@ -200,14 +223,32 @@ async function run() {
     // Record user's initial foreground HWND before launching browser
     const initialState = probeDesktopStateSync(0);
 
-    // 3. Start mcp-spill-proxy.mjs over stdio + verify 6-eager schema budget
-    mcpClient = new McpStdioClient();
+    // 3. Start mcp-spill-proxy.mjs on isolated bridge port/state/extension + verify 6-eager schema budget
+    mcpClient = new McpStdioClient({
+      CUA_FAST_BRIDGE_PORT: String(bridgePort),
+      CUA_FAST_STATE_DIR: tempStateDir,
+      CUA_FAST_EXTENSION_DIR: tempExtDir,
+    });
     await mcpClient.rpc("initialize", {
       protocolVersion: "2025-03-26",
       capabilities: {},
       clientInfo: { name: "cua-fast-live-e2e", version: "1.0.0" },
     });
     mcpClient.notify("notifications/initialized");
+
+    const cfgPath = path.join(tempExtDir, "bridge-config.json");
+    let secret = "";
+    for (let i = 0; i < 60; i++) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+        if (parsed?.token && parsed?.port === bridgePort) {
+          secret = parsed.token;
+          break;
+        }
+      } catch {}
+      await sleep(50);
+    }
+    assert(secret, `Isolated bridge-config.json was not written on port ${bridgePort}`);
 
     const listMsg = await mcpClient.rpc("tools/list", {});
     const tools = listMsg.result?.tools || [];
@@ -216,15 +257,14 @@ async function run() {
     const top6Bytes = Buffer.byteLength(JSON.stringify(tools.slice(0, 6)), "utf8");
     assert(top6Bytes < 9500, `Expected top 6 eager schemas < 9500B, got ${top6Bytes}`);
 
-    // 4. Launch isolated unbranded Chromium with --load-extension=extension/ & loopback proxy bypass
+    // 4. Launch isolated unbranded Chromium with isolated tempExtDir & loopback proxy bypass
     const browserExe = findChromiumExe();
-    const extDir = path.join(REPO_ROOT, "extension");
     chromeProc = spawn(
       browserExe,
       [
         `--user-data-dir=${tempUserDataDir}`,
-        `--disable-extensions-except=${extDir}`,
-        `--load-extension=${extDir}`,
+        `--disable-extensions-except=${tempExtDir}`,
+        `--load-extension=${tempExtDir}`,
         "--no-proxy-server",
         "--proxy-bypass-list=<-loopback>",
         "--no-first-run",
@@ -260,7 +300,7 @@ async function run() {
       }
       try {
         const stRes = await httpGetJson(
-          `http://127.0.0.1:${BRIDGE_PORT}/api/status`,
+          `http://127.0.0.1:${bridgePort}/api/status`,
           { Authorization: `Bearer ${secret}` },
           1000,
         );
@@ -331,7 +371,57 @@ async function run() {
     assert.equal(postStateA.trayTopMost, true, "Shell_TrayWnd must keep WS_EX_TOPMOST (0x88)");
     assert.equal(postStateA.overlayCount, 0, "Zero Cua.AgentCursorOverlay windows allowed");
 
-    // 8a. Hybrid Boundary Detection on <input type="file"> while still minimized
+    // 7b. Live Test A2: Engine A zero-focus chunked upload_file WHILE MINIMIZED
+    const samplePdfPath = path.join(tempRoot, "lab-report-v107.pdf");
+    fs.writeFileSync(samplePdfPath, Buffer.alloc(128 * 1024, 0x50));
+    const tUpload0 = Date.now();
+    const resUploadMsg = await mcpClient.rpc("tools/call", {
+      name: "run_browser_pipeline",
+      arguments: {
+        mode: "auto",
+        urlPattern: `127.0.0.1:${PORTAL_PORT}`,
+        steps: [
+          { action: "upload_file", query: "上传实验报告", filePath: samplePdfPath },
+          { action: "wait_text", pattern: "已选择：lab-report-v107.pdf" },
+          { action: "read_text", key: "uploadText" },
+        ],
+      },
+    });
+    const tUploadOuterMs = Date.now() - tUpload0;
+    const resUpload = parseMcpToolJson(resUploadMsg);
+    const postStateUpload = probeDesktopStateSync(testHwnd);
+    assert.equal(resUpload.ok, true, `Minimized upload_file failed: ${JSON.stringify(resUpload)}`);
+    assert.equal(resUpload.routeUsed, "extension-background");
+    assert.equal(resUpload.focusStolen, false);
+    assert(
+      resUpload.reads?.uploadText?.includes("已选择：lab-report-v107.pdf"),
+      `Unexpected uploadText: ${resUpload.reads?.uploadText}`,
+    );
+    assert.equal(postStateUpload.targetIsIconic, true, "Chromium MUST stay minimized during upload_file");
+    assert.equal(
+      postStateUpload.foregroundHwnd,
+      preState.foregroundHwnd,
+      "upload_file MUST NOT steal foreground focus",
+    );
+    assert.equal(postStateUpload.trayTopMost, true, "Shell_TrayWnd must keep WS_EX_TOPMOST during upload_file");
+    assert.equal(postStateUpload.overlayCount, 0, "Zero overlays allowed during upload_file");
+
+    // 8a. Accidental file-click guard (mode=auto) + raw boundary handoff diagnostic (mode=extension) while minimized
+    const resAutoBlockMsg = await mcpClient.rpc("tools/call", {
+      name: "run_browser_pipeline",
+      arguments: {
+        mode: "auto",
+        urlPattern: `127.0.0.1:${PORTAL_PORT}`,
+        steps: [{ action: "click", query: "上传实验报告" }],
+      },
+    });
+    const resAutoBlock = parseMcpToolJson(resAutoBlockMsg);
+    const postStateAutoBlock = probeDesktopStateSync(testHwnd);
+    assert.equal(resAutoBlock.ok, false);
+    assert.equal(resAutoBlock.fallbackToUia, false);
+    assert.equal(resAutoBlock.reason, "file_dialog_requires_uia_use_upload_file_step");
+    assert.equal(postStateAutoBlock.targetIsIconic, true, "Auto file-click guard must stay minimized");
+
     const resBoundaryMsg = await mcpClient.rpc("tools/call", {
       name: "run_browser_pipeline",
       arguments: {
@@ -413,6 +503,7 @@ if ($prev -ne [IntPtr]::Zero -and [LiveE2EWin]::IsWindow($prev)) {
         outerMs: tAOuterMs,
         totalMs: resA.totalMs,
         stepsCount: resA.steps?.length || 0,
+        steps: resA.steps,
         remainedMinimized: postStateA.targetIsIconic,
         focusStolen: postStateA.foregroundHwnd !== preState.foregroundHwnd,
         trayTopMost: postStateA.trayTopMost,
@@ -420,9 +511,20 @@ if ($prev -ne [IntPtr]::Zero -and [LiveE2EWin]::IsWindow($prev)) {
         overlayCount: postStateA.overlayCount,
         readSnippet: resA.reads?.logText?.slice(0, 120) || "",
       },
+      uploadFile_minimized: {
+        ok: resUpload.ok,
+        routeUsed: resUpload.routeUsed,
+        outerMs: tUploadOuterMs,
+        totalMs: resUpload.totalMs,
+        remainedMinimized: postStateUpload.targetIsIconic,
+        focusStolen: postStateUpload.foregroundHwnd !== preState.foregroundHwnd,
+        trayTopMost: postStateUpload.trayTopMost,
+        overlayCount: postStateUpload.overlayCount,
+      },
       hybridBoundaryHandoff: {
         ok: true,
         triggeredOn: "input[type=file]",
+        autoBlockedReason: resAutoBlock.reason,
         fallbackToUia: resBoundary.fallbackToUia,
         reason: resBoundary.reason,
         remainedMinimized: postStateBoundary.targetIsIconic,
@@ -464,7 +566,7 @@ if ($prev -ne [IntPtr]::Zero -and [LiveE2EWin]::IsWindow($prev)) {
     }
     await sleep(300);
     try {
-      fs.rmSync(tempUserDataDir, { recursive: true, force: true });
+      fs.rmSync(tempRoot, { recursive: true, force: true });
     } catch {}
   }
 }

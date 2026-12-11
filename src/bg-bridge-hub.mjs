@@ -1,4 +1,6 @@
+import { isUtf8 } from "node:buffer";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,6 +16,51 @@ const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES = 16 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
+const STAGED_FILE_TTL_MS = 10 * 60 * 1000;
+const MAX_STAGED_CHUNK_BYTES = 8 * 1024 * 1024;
+const TABS_CACHE_MS = 1500;
+const HEARTBEAT_MS = 15000;
+let peerAgent = null;
+let peerHandles = 0;
+
+function getPeerAgent() {
+  if (!peerAgent) {
+    peerAgent = new http.Agent({ keepAlive: true, maxSockets: 16, keepAliveMsecs: 15000 });
+    peerAgent.on("free", (socket) => {
+      socket.unref?.();
+    });
+  }
+  return peerAgent;
+}
+const MIME_TYPES_BY_EXT = {
+  ".pdf": "application/pdf",
+  ".zip": "application/zip",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".doc": "application/msword",
+  ".md": "text/markdown; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".xls": "application/vnd.ms-excel",
+  ".7z": "application/x-7z-compressed",
+  ".rar": "application/vnd.rar",
+  ".tar": "application/x-tar",
+  ".gz": "application/gzip",
+  ".tgz": "application/gzip",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".mp4": "video/mp4",
+};
+
+function inferMimeType(filePath) {
+  const ext = path.extname(String(filePath || "")).toLowerCase();
+  return MIME_TYPES_BY_EXT[ext] || "application/octet-stream";
+}
 
 function safeEqualSecret(candidate, expected) {
   if (typeof candidate !== "string" || typeof expected !== "string" || expected.length === 0) {
@@ -54,7 +101,7 @@ function readJsonBody(req, maxBytes = MAX_HTTP_BODY_BYTES) {
         err.statusCode = 413;
         err.code = "PAYLOAD_TOO_LARGE";
         reject(err);
-        req.destroy();
+        chunks.length = 0; // Drain the request so the caller can receive the 413.
         return;
       }
       chunks.push(chunk);
@@ -146,6 +193,41 @@ function detectBrowserName(ua) {
   return "unknown";
 }
 
+function isInternalBridgeTabUrl(url) {
+  return /^(chrome|edge|devtools|chrome-extension|about):/i.test(String(url || "").trim());
+}
+
+function matchesBridgePattern(text, pattern) {
+  if (!pattern) return true;
+  const value = String(text || "");
+  const raw = String(pattern);
+  const regexLiteral = /^\/(.+)\/([gimsuy]*)$/.exec(raw);
+  if (regexLiteral) {
+    try {
+      return new RegExp(regexLiteral[1], regexLiteral[2] || "i").test(value);
+    } catch {
+      return false;
+    }
+  }
+  if (value.toLowerCase().includes(raw.toLowerCase())) {
+    return true;
+  }
+  if (raw.includes("*") && !/[()[\]{}^$\\+|]|\.\*/.test(raw)) {
+    const globRe = raw
+      .split("*")
+      .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join(".*");
+    try {
+      if (new RegExp(globRe, "i").test(value)) return true;
+    } catch {}
+  }
+  try {
+    return new RegExp(raw, "i").test(value);
+  } catch {
+    return false;
+  }
+}
+
 function compareSemver(a, b) {
   const pa = String(a || "0.0.0").split(".").map((n) => parseInt(n, 10) || 0);
   const pb = String(b || "0.0.0").split(".").map((n) => parseInt(n, 10) || 0);
@@ -169,62 +251,68 @@ function isConnRefusedError(err) {
   return false;
 }
 
-function peerHttpRequest({ port, secret, method, apiPath, body, timeoutMs }) {
+function peerHttpRequest({ port, secret, method, apiPath, body, timeoutMs, active }) {
   return new Promise((resolve, reject) => {
-    const payloadStr = body !== undefined ? JSON.stringify(body) : null;
-    const headers = {
-      Authorization: `Bearer ${secret}`,
-      Connection: "close",
-    };
-    if (payloadStr !== null) {
+    const payload = body === undefined ? null : JSON.stringify(body);
+    const headers = { Authorization: `Bearer ${secret}` };
+    if (payload !== null) {
       headers["Content-Type"] = "application/json; charset=utf-8";
-      headers["Content-Length"] = Buffer.byteLength(payloadStr);
+      headers["Content-Length"] = Buffer.byteLength(payload);
     }
-
-    const req = http.request(
-      {
-        host: BRIDGE_HOST,
-        port,
-        path: apiPath,
-        method,
-        headers,
-      },
-      (res) => {
-        const chunks = [];
-        res.on("data", (c) => chunks.push(c));
-        res.on("end", () => {
+    const req = http.request({ host: BRIDGE_HOST, port, path: apiPath, method, headers, agent: getPeerAgent() });
+    req.on("socket", (socket) => {
+      socket.ref?.();
+    });
+    active.add(req);
+    const timer = setTimeout(() => {
+      req.destroy(Object.assign(new Error("Peer request timeout"), { code: "ETIMEDOUT" }));
+    }, Math.min(timeoutMs, 0x7fffffff));
+    timer.unref();
+    const finish = (err, value) => {
+      clearTimeout(timer);
+      active.delete(req);
+      if (err) reject(err);
+      else resolve(value);
+    };
+    req.on("error", (err) => {
+      err.reusedSocket = req.reusedSocket;
+      finish(err);
+    });
+    req.on("response", (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("error", (err) => finish(err));
+      res.on("end", () => {
+        try {
           const raw = Buffer.concat(chunks).toString("utf8");
-          try {
-            const parsed = raw ? JSON.parse(raw) : {};
-            if (res.statusCode && res.statusCode >= 400) {
-              const err = new Error(parsed.error || `Peer HTTP ${res.statusCode}`);
-              err.statusCode = res.statusCode;
-              err.response = parsed;
-              reject(err);
-              return;
-            }
-            resolve(parsed);
-          } catch (parseErr) {
-            reject(parseErr);
+          const parsed = raw ? JSON.parse(raw) : {};
+          if (res.statusCode >= 400) {
+            throw Object.assign(new Error(parsed?.error || `Peer HTTP ${res.statusCode}`), {
+              statusCode: res.statusCode, response: parsed,
+            });
           }
-        });
-      },
-    );
-
-    if (timeoutMs > 0) {
-      req.setTimeout(timeoutMs, () => {
-        const err = new Error("Peer request timeout");
-        err.code = "ETIMEDOUT";
-        req.destroy(err);
+          finish(null, parsed);
+        } catch (err) {
+          finish(err);
+        }
       });
-    }
-
-    req.on("error", reject);
-    if (payloadStr !== null) {
-      req.write(payloadStr);
-    }
-    req.end();
+    });
+    req.end(payload);
   });
+}
+
+function tabScore(tabs, req) {
+  if (Number.isInteger(req.tabId)) return tabs.some((t) => t?.id === req.tabId) ? 3 : 0;
+  let score = 0;
+  for (const tab of tabs) {
+    if (!tab) continue;
+    const url = tab.url && !isInternalBridgeTabUrl(tab.url) ? tab.url : tab.pendingUrl;
+    if (!url || isInternalBridgeTabUrl(url) ||
+        !matchesBridgePattern(url, req.urlPattern) || !matchesBridgePattern(tab.title, req.windowTitle)) continue;
+    if (tab.active) return 2;
+    score = 1;
+  }
+  return score;
 }
 
 async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
@@ -247,22 +335,66 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
 
   const sockets = new Set();
   const pendingRpcs = new Map();
+  const stagedFiles = new Map();
+  const tabAffinity = new Map();
   let actualPort = targetPort;
   let closed = false;
 
-  function getHealthyEntries() {
-    const entries = Array.from(sockets).filter(
-      (entry) => !entry.closed && !entry.socket.destroyed && entry.socket.writable,
-    );
-    return entries.reverse().sort((a, b) => compareSemver(b.version, a.version));
+  function invalidateTabs(entry) {
+    entry.tabsCache = null;
+    entry.tabsPending = null;
+    entry.tabsGeneration++;
+    for (const [id, owner] of tabAffinity) {
+      if (owner.entryId === entry.id) tabAffinity.delete(id);
+    }
   }
 
-  function sendWsJson(entry, obj) {
-    if (entry.closed || entry.socket.destroyed || !entry.socket.writable) {
+  function removeEntry(entry, reason) {
+    if (entry.closed) return;
+    entry.closed = true;
+    sockets.delete(entry);
+    invalidateTabs(entry);
+    for (const id of entry.pendingIds) {
+      const rpc = pendingRpcs.get(id);
+      if (!rpc) continue;
+      const fallback = rpc.fallback(reason);
+      // After a write, loss of the connection leaves execution progress unknown.
+      if (rpc.type === "exec_pipeline" && rpc.sent) fallback.fallbackToUia = false;
+      settlePending(id, fallback);
+    }
+  }
+
+  function evict(entry, reason = "extension_disconnected") {
+    removeEntry(entry, reason);
+    entry.socket.destroy();
+  }
+
+  function healthy(entry, now = Date.now()) {
+    if (entry.closed) return false;
+    if (entry.socket.destroyed || !entry.socket.writable || entry.socket.readableEnded ||
+        (entry.pingAt && now - entry.pingAt >= HEARTBEAT_MS) ||
+        now - entry.lastSeenAt > 3 * HEARTBEAT_MS) {
+      evict(entry);
       return false;
     }
-    entry.socket.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(obj), "utf8")));
     return true;
+  }
+
+  function getHealthyEntries() {
+    const now = Date.now();
+    return Array.from(sockets).filter((entry) => healthy(entry, now))
+      .reverse().sort((a, b) => compareSemver(b.version, a.version));
+  }
+
+  function writeFrame(entry, frame) {
+    if (!healthy(entry)) return false;
+    try {
+      entry.socket.write(frame, (err) => { if (err) evict(entry); });
+      return true; // write(false) signals backpressure, not a failed write.
+    } catch {
+      evict(entry);
+      return false;
+    }
   }
 
   function settlePending(id, value) {
@@ -280,26 +412,24 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
     }
 
     const id = crypto.randomUUID();
+    const text = JSON.stringify(payload !== undefined ? { id, type, payload } : { id, type });
+    if (Buffer.byteLength(text) > MAX_WS_FRAME_BYTES) return Promise.resolve(fallbackPayload("frame_too_large"));
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         settlePending(id, fallbackPayload("bridge_timeout"));
-      }, timeoutMs);
-
+      }, Math.min(timeoutMs, 0x7fffffff));
+      const rpc = { resolve, timer, entry, type, fallback: fallbackPayload, sent: false };
       entry.pendingIds.add(id);
-      pendingRpcs.set(id, { resolve, timer, entry });
-
-      const message = payload !== undefined ? { id, type, payload } : { id, type };
-      const sent = sendWsJson(entry, message);
-      if (!sent) {
-        settlePending(id, fallbackPayload("extension_disconnected"));
-      }
+      pendingRpcs.set(id, rpc);
+      rpc.sent = writeFrame(entry, encodeWsFrame(0x1, text));
+      if (!rpc.sent) settlePending(id, fallbackPayload("extension_disconnected"));
     });
   }
 
   async function getStatus() {
     const extensions = [];
     for (const entry of sockets) {
-      if (!entry.closed && !entry.socket.destroyed) {
+      if (healthy(entry)) {
         extensions.push({
           id: entry.id,
           extensionId: entry.extensionId,
@@ -307,7 +437,7 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
           userAgent: entry.userAgent,
           version: entry.version,
           connectedAt: entry.connectedAt,
-          lastSeenAt: entry.lastSeenAt,
+          lastSeenAt: new Date(entry.lastSeenAt).toISOString(),
         });
       }
     }
@@ -320,6 +450,41 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
     };
   }
 
+  function fetchTabs(entry, timeoutMs) {
+    if (entry.tabsPending) return entry.tabsPending;
+    const generation = entry.tabsGeneration;
+    const pending = dispatchRpcToEntry(entry, "list_tabs", undefined, timeoutMs,
+      (reason) => ({ ok: false, reason, tabs: [] })).then((res) => {
+      if (entry.tabsGeneration === generation && res?.ok && Array.isArray(res.tabs)) {
+        entry.tabsCache = { tabs: res.tabs, fetchedAt: Date.now() };
+      }
+      return res;
+    }).finally(() => {
+      if (entry.tabsPending === pending) entry.tabsPending = null;
+    });
+    entry.tabsPending = pending;
+    return pending;
+  }
+
+  async function rankCandidates(entries, req, allowCache) {
+    const now = Date.now();
+    let usedCache = false;
+    const ranked = await Promise.all(entries.map(async (entry) => {
+      let tabs;
+      if (allowCache && entry.tabsCache && now - entry.tabsCache.fetchedAt < TABS_CACHE_MS) {
+        usedCache = true;
+        tabs = entry.tabsCache.tabs;
+      } else {
+        const res = await fetchTabs(entry, 1200);
+        tabs = Array.isArray(res?.tabs) ? res.tabs : [];
+      }
+      return { entry, score: tabScore(tabs, req) };
+    }));
+    ranked.sort((a, b) => b.score - a.score);
+    if (usedCache && !ranked[0]?.score) return rankCandidates(entries, req, false);
+    return { entries: ranked.map((item) => item.entry), usedCache };
+  }
+
   async function listTabs() {
     const healthy = getHealthyEntries();
     if (healthy.length === 0) {
@@ -327,13 +492,7 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
     }
     const perEntry = await Promise.all(
       healthy.map(async (entry) => {
-        const res = await dispatchRpcToEntry(
-          entry,
-          "list_tabs",
-          undefined,
-          Math.min(defaultTimeoutMs, 4000),
-          (reason) => ({ ok: false, reason, tabs: [] }),
-        );
+        const res = await fetchTabs(entry, Math.min(defaultTimeoutMs, 4000));
         const browser = detectBrowserName(entry.userAgent);
         const extensionVersion = entry.version || null;
         return {
@@ -354,11 +513,12 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
   }
 
   async function execPipeline(req = {}) {
-    const timeoutMs =
+    let timeoutMs =
       Number.isInteger(req?.timeoutMs) && req.timeoutMs > 0
         ? req.timeoutMs
         : defaultTimeoutMs;
-    const mkFallback = (reason) => ({
+    const mkFallback = (reason, browser = "unknown") => ({
+      browser,
       ok: false,
       fallbackToUia: reason !== "bridge_timeout",
       reason,
@@ -370,34 +530,147 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
     if (typeof req?.browser === "string" && req.browser.trim()) {
       const wantedBrowser = req.browser.trim().toLowerCase();
       candidates = candidates.filter((e) => detectBrowserName(e.userAgent) === wantedBrowser);
-      if (candidates.length === 0) {
-        return mkFallback("no_extension_connected");
-      }
     }
     if (typeof req?.extensionId === "string" && req.extensionId.trim()) {
       const wantedExt = req.extensionId.trim();
       candidates = candidates.filter((e) => e.extensionId === wantedExt);
-      if (candidates.length === 0) {
-        return mkFallback("no_extension_connected");
-      }
     }
     if (candidates.length === 0) {
       return mkFallback("no_extension_connected");
     }
 
-    let lastRes = null;
-    for (let i = 0; i < candidates.length; i += 1) {
-      const entry = candidates[i];
-      const res = await dispatchRpcToEntry(entry, "exec_pipeline", req, timeoutMs, mkFallback);
-      lastRes = res;
-      if (res?.ok) return res;
-      const reasonStr = String(res?.reason || "");
-      const tabNotInBrowser =
-        Number.isInteger(req?.tabId) &&
-        /no tab with id|tab_resolution_failed|tab_not_found/i.test(reasonStr);
-      if (!tabNotInBrowser) return res;
+    const hasTarget = Number.isInteger(req.tabId) || Boolean(req.urlPattern || req.windowTitle);
+    const rawSteps = Array.isArray(req.steps) ? req.steps : [];
+    const changesTabs = rawSteps.some((step) => step?.action === "open_url" || step?.action === "close_tab");
+    let cachedRoute = false;
+    if (candidates.length > 1 && hasTarget) {
+      const owner = tabAffinity.get(req.tabId);
+      const preferred = owner && candidates.find((entry) => entry.id === owner.entryId);
+      if (preferred) {
+        candidates = [preferred, ...candidates.filter((entry) => entry !== preferred)];
+        cachedRoute = true;
+      } else {
+        const first = rawSteps[0];
+        const canCache = first?.action !== "open_url" && !(first?.action === "close_tab" && first.urlPattern);
+        const ranked = await rankCandidates(candidates, req, canCache);
+        candidates = ranked.entries;
+        cachedRoute = ranked.usedCache;
+      }
     }
-    return lastRes || mkFallback("no_extension_connected");
+    const initialBrowser = detectBrowserName(candidates[0]?.userAgent);
+
+    const mintedTickets = [];
+    try {
+      const now = Date.now();
+      for (const [tk, info] of stagedFiles.entries()) {
+        if (!info || info.expiresAt < now) stagedFiles.delete(tk);
+      }
+
+      const preparedSteps = [];
+      let totalUploadBytes = 0;
+
+      for (const rawStep of rawSteps) {
+        if (rawStep && rawStep.action === "upload_file") {
+          const candidatePaths = Array.isArray(rawStep.filePaths)
+            ? rawStep.filePaths
+            : Array.isArray(rawStep.files)
+              ? rawStep.files
+              : rawStep.filePath
+                ? [rawStep.filePath]
+                : [];
+          if (candidatePaths.length === 0) {
+            return { ...mkFallback("upload_file_missing_path", initialBrowser), fallbackToUia: false };
+          }
+          const stagedList = [];
+          for (const rawPath of candidatePaths) {
+            const absPath = path.resolve(String(rawPath || ""));
+            let st;
+            try {
+              st = await fs.promises.stat(absPath);
+            } catch {
+              return { ...mkFallback(`upload_file_not_found:${absPath}`, initialBrowser), fallbackToUia: false };
+            }
+            if (!st.isFile()) {
+              return { ...mkFallback(`upload_file_not_file:${absPath}`, initialBrowser), fallbackToUia: false };
+            }
+            const ticket = crypto.randomBytes(24).toString("hex");
+            const fileName = path.basename(absPath);
+            const mimeType = inferMimeType(absPath);
+            const lastModified = Math.round(st.mtimeMs || Date.now());
+            stagedFiles.set(ticket, {
+              filePath: absPath,
+              fileName,
+              mimeType,
+              size: st.size,
+              mtimeMs: st.mtimeMs,
+              dev: st.dev,
+              ino: st.ino,
+              lastModified,
+              expiresAt: Date.now() + STAGED_FILE_TTL_MS,
+            });
+            mintedTickets.push(ticket);
+            totalUploadBytes += st.size;
+            stagedList.push({ ticket, fileName, mimeType, size: st.size, lastModified });
+          }
+          const cloned = { ...rawStep, stagedFiles: stagedList };
+          delete cloned.filePath;
+          delete cloned.filePaths;
+          delete cloned.files;
+          preparedSteps.push(cloned);
+        } else {
+          preparedSteps.push(rawStep);
+        }
+      }
+
+      if (totalUploadBytes > 0) {
+        timeoutMs = Math.max(
+          timeoutMs,
+          30000 + Math.ceil(totalUploadBytes / (4 * 1024 * 1024)) * 1500,
+        );
+      }
+
+      const rpcReq = { ...req, steps: preparedSteps };
+      let lastRes;
+      for (let i = 0; i < candidates.length; i++) {
+        const entry = candidates[i];
+        const browser = detectBrowserName(entry.userAgent);
+        if (!healthy(entry)) continue;
+        if (changesTabs) invalidateTabs(entry);
+        const generation = entry.tabsGeneration;
+        const reply = await dispatchRpcToEntry(entry, "exec_pipeline", rpcReq, timeoutMs,
+          (reason) => mkFallback(reason, browser));
+        if (changesTabs) invalidateTabs(entry); // Also discard probes made during the mutation.
+        if (!reply || typeof reply.ok !== "boolean") {
+          return { ...mkFallback("invalid_extension_result", browser), fallbackToUia: false };
+        }
+        lastRes = { ...reply, browser };
+        if (reply.ok) {
+          const id = Number.isInteger(reply.tabId) ? reply.tabId : req.tabId;
+          if (Number.isInteger(id) && !changesTabs && !entry.closed && entry.tabsGeneration === generation) {
+            tabAffinity.set(id, { entryId: entry.id, updatedAt: Date.now() });
+          }
+          return lastRes;
+        }
+        const targetMiss = /^(?:tab_not_found|tab_resolution_failed|no_ready_web_tab|no tab with id)\b/i
+          .test(String(reply.reason || ""));
+        if (!targetMiss || (!hasTarget && reply.reason !== "no_ready_web_tab") ||
+            reply.completedSteps !== 0 || !Array.isArray(reply.steps) || reply.steps.length) return lastRes;
+        invalidateTabs(entry);
+        if (cachedRoute) {
+          const remaining = candidates.slice(i + 1).filter((other) => healthy(other));
+          if (!remaining.length) break;
+          const ranked = await rankCandidates(remaining, req, false);
+          candidates = [entry, ...ranked.entries]; // One fresh, side-effect-free resolution retry.
+          i = 0;
+          cachedRoute = false;
+        }
+      }
+      return lastRes || mkFallback("no_extension_connected");
+    } finally {
+      for (const tk of mintedTickets) {
+        stagedFiles.delete(tk);
+      }
+    }
   }
 
   async function reloadExtensions() {
@@ -432,9 +705,19 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
   }
 
   const server = http.createServer(async (req, res) => {
+    let url;
+    try { url = new URL(req.url || "/", `http://${BRIDGE_HOST}`); }
+    catch { sendJson(res, 400, { ok: false, error: "invalid_url" }); return; }
+
     if (req.headers.origin !== undefined) {
-      sendJson(res, 403, { ok: false, error: "origin_forbidden" });
-      return;
+      const isExtStagedFetch =
+        req.method === "GET" &&
+        url.pathname === "/api/staged-file" &&
+        /^(chrome-extension|extension):\/\/[^\s/]+$/i.test(String(req.headers.origin || "").trim());
+      if (!isExtStagedFetch) {
+        sendJson(res, 403, { ok: false, error: "origin_forbidden" });
+        return;
+      }
     }
 
     const authHeader = req.headers.authorization;
@@ -445,8 +728,6 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
       return;
     }
 
-    const url = new URL(req.url || "/", `http://${BRIDGE_HOST}`);
-
     if (req.method === "GET" && url.pathname === "/api/status") {
       sendJson(res, 200, await getStatus());
       return;
@@ -454,6 +735,57 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
 
     if (req.method === "GET" && url.pathname === "/api/tabs") {
       sendJson(res, 200, await listTabs());
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/staged-file") {
+      const ticket = url.searchParams.get("ticket") || "";
+      const entry = stagedFiles.get(ticket);
+      if (!entry || entry.expiresAt < Date.now()) {
+        if (entry) stagedFiles.delete(ticket);
+        sendJson(res, 404, { ok: false, error: "staged_file_not_found" });
+        return;
+      }
+      const offset = Number(url.searchParams.get("offset") || "0");
+      const requestedLen = Number(url.searchParams.get("length") || String(MAX_STAGED_CHUNK_BYTES));
+      if (
+        !Number.isSafeInteger(offset) ||
+        offset < 0 || offset > entry.size ||
+        !Number.isSafeInteger(requestedLen) ||
+        requestedLen < 0 ||
+        requestedLen > MAX_STAGED_CHUNK_BYTES
+      ) {
+        sendJson(res, 400, { ok: false, error: "invalid_byte_range" });
+        return;
+      }
+      const readLen = Math.min(requestedLen, entry.size - offset);
+      let file;
+      try {
+        file = await fs.promises.open(entry.filePath, "r");
+        const st = await file.stat();
+        if (st.size !== entry.size || st.mtimeMs !== entry.mtimeMs || st.dev !== entry.dev || st.ino !== entry.ino) {
+          throw new Error("staged_file_changed");
+        }
+        const buf = Buffer.allocUnsafe(readLen);
+        let used = 0;
+        while (used < readLen) {
+          const { bytesRead } = await file.read(buf, used, readLen - used, offset + used);
+          if (!bytesRead) throw new Error("staged_file_changed");
+          used += bytesRead;
+        }
+        if (stagedFiles.get(ticket) !== entry || entry.expiresAt <= Date.now()) {
+          sendJson(res, 404, { ok: false, error: "staged_file_not_found" });
+        } else if (!res.destroyed) {
+          res.writeHead(200, {
+            "Content-Type": "application/octet-stream", "Content-Length": buf.length, "Cache-Control": "no-store",
+          });
+          res.end(buf);
+        }
+      } catch (err) {
+        sendJson(res, err?.code === "ENOENT" ? 404 : 409, { ok: false, error: "staged_file_unavailable" });
+      } finally {
+        if (file) await file.close();
+      }
       return;
     }
 
@@ -478,7 +810,10 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
   });
 
   server.on("upgrade", (req, socket, head) => {
-    const url = new URL(req.url || "/", `http://${BRIDGE_HOST}`);
+    socket.on("error", () => socket.destroy());
+    let url;
+    try { url = new URL(req.url || "/", `http://${BRIDGE_HOST}`); }
+    catch { socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"); return; }
     if (url.pathname !== "/ws") {
       socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
       socket.destroy();
@@ -500,7 +835,8 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
 
     const upgradeHeader = String(req.headers.upgrade || "").toLowerCase();
     const wsKey = req.headers["sec-websocket-key"];
-    if (upgradeHeader !== "websocket" || typeof wsKey !== "string" || !wsKey.trim()) {
+    if (req.method !== "GET" || upgradeHeader !== "websocket" || req.headers["sec-websocket-version"] !== "13" ||
+        typeof wsKey !== "string" || !/^[A-Za-z0-9+/]{22}==$/.test(wsKey)) {
       socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
@@ -533,41 +869,27 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
       userAgent: null,
       version: null,
       connectedAt: new Date().toISOString(),
-      lastSeenAt: new Date().toISOString(),
+      lastSeenAt: Date.now(),
+      pingAt: 0,
       closed: false,
       pendingIds: new Set(),
+      tabsCache: null,
+      tabsPending: null,
+      tabsGeneration: 0,
     };
     sockets.add(entry);
 
-    let rxBuffer = head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
-    let fragOpcode = null;
-    let fragChunks = [];
-
-    function cleanupSocket(reason = "extension_disconnected") {
-      if (entry.closed) return;
-      entry.closed = true;
-      sockets.delete(entry);
-      for (const rpcId of Array.from(entry.pendingIds)) {
-        const pending = pendingRpcs.get(rpcId);
-        if (pending) {
-          settlePending(rpcId, {
-            ok: false,
-            fallbackToUia: true,
-            reason,
-            completedSteps: 0,
-            steps: [],
-            reads: {},
-            tabs: [],
-          });
-        }
-      }
+    function closeFrame(code, reason = "") {
+      removeEntry(entry, "extension_disconnected");
+      if (socket.writable && !socket.destroyed) socket.end(encodeCloseFrame(code, reason), () => socket.destroy());
+      else socket.destroy();
     }
 
-    function handleTextMessage(text) {
-      entry.lastSeenAt = new Date().toISOString();
+    function handleTextMessage(payload) {
+      if (!isUtf8(payload)) { closeFrame(1007, "Invalid UTF-8"); return; }
       let msg;
       try {
-        msg = JSON.parse(text);
+        msg = JSON.parse(payload.toString("utf8"));
       } catch {
         return;
       }
@@ -581,129 +903,107 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
       }
 
       if (msg.type === "ping") {
-        sendWsJson(entry, { type: "pong", ...(msg.id ? { id: msg.id } : {}), ts: Date.now() });
+        writeFrame(entry, encodeWsFrame(1, JSON.stringify({
+          type: "pong", ...(msg.id !== undefined ? { id: msg.id } : {}), ts: Date.now(),
+        })));
         return;
       }
 
-      if (msg.type === "result" && typeof msg.id === "string") {
+      if (msg.type === "result" && pendingRpcs.get(msg.id)?.entry === entry) {
         settlePending(msg.id, msg.payload !== undefined ? msg.payload : msg);
       }
     }
 
-    function consumeFrames() {
-      while (rxBuffer.length >= 2) {
-        const b0 = rxBuffer[0];
-        const b1 = rxBuffer[1];
-        const fin = (b0 & 0x80) !== 0;
-        const opcode = b0 & 0x0f;
-        const masked = (b1 & 0x80) !== 0;
-        const len7 = b1 & 0x7f;
+    // Keep at most one incomplete frame and one bounded fragmented message. TCP chunks
+    // can end anywhere, including inside a length, mask, or UTF-8 code point.
+    const header = Buffer.allocUnsafe(14);
+    let headerUsed = 0, headerNeed = 2, frame = null;
+    let fragmentOpcode = 0, fragmentBytes = 0, fragments = Buffer.alloc(0);
 
-        let offset = 2;
-        let payloadLen = len7;
-
-        if (len7 === 126) {
-          if (rxBuffer.length < 4) break;
-          payloadLen = rxBuffer.readUInt16BE(2);
-          offset = 4;
-        } else if (len7 === 127) {
-          if (rxBuffer.length < 10) break;
-          const bigLen = rxBuffer.readBigUInt64BE(2);
-          if (bigLen > BigInt(MAX_WS_FRAME_BYTES)) {
-            socket.write(encodeCloseFrame(1009, "Frame too large"));
-            socket.end();
-            cleanupSocket("frame_too_large");
-            return;
-          }
-          payloadLen = Number(bigLen);
-          offset = 10;
+    function deliver(op, fin, payload) {
+      entry.lastSeenAt = Date.now();
+      if (op === 8) {
+        const code = payload.length >= 2 ? payload.readUInt16BE() : 1000;
+        if (payload.length === 1 || (code < 1000 || (code >= 1016 && code < 3000) || code >= 5000 ||
+            [1004, 1005, 1006, 1015].includes(code))) return closeFrame(1002);
+        if (!isUtf8(payload.subarray(2))) return closeFrame(1007);
+        return closeFrame(code);
+      }
+      if (op === 9) { writeFrame(entry, encodeWsFrame(10, payload)); return; }
+      if (op === 10) { entry.pingAt = 0; return; }
+      if (op && fin) {
+        if (op === 1) handleTextMessage(payload);
+        return;
+      }
+      if (op) fragmentOpcode = op;
+      const size = fragmentBytes + payload.length;
+      if (fragmentOpcode === 1) {
+        if (size > fragments.length) {
+          const next = Buffer.allocUnsafe(Math.min(MAX_WS_FRAME_BYTES, Math.max(size, 256, fragments.length * 2)));
+          fragments.copy(next, 0, 0, fragmentBytes);
+          fragments = next;
         }
-
-        if (payloadLen > MAX_WS_FRAME_BYTES) {
-          socket.write(encodeCloseFrame(1009, "Frame too large"));
-          socket.end();
-          cleanupSocket("frame_too_large");
-          return;
-        }
-
-        const headerLen = offset + (masked ? 4 : 0);
-        const totalLen = headerLen + payloadLen;
-        if (rxBuffer.length < totalLen) break;
-
-        let payload = rxBuffer.subarray(headerLen, totalLen);
-        if (masked) {
-          const maskKey = rxBuffer.subarray(offset, offset + 4);
-          const unmasked = Buffer.allocUnsafe(payloadLen);
-          for (let i = 0; i < payloadLen; i++) {
-            unmasked[i] = payload[i] ^ maskKey[i & 3];
-          }
-          payload = unmasked;
-        } else {
-          payload = Buffer.from(payload);
-        }
-
-        rxBuffer = rxBuffer.subarray(totalLen);
-
-        if (opcode === 0x8) {
-          const closeCode = payload.length >= 2 ? payload.readUInt16BE(0) : 1000;
-          if (!socket.destroyed && socket.writable) {
-            socket.write(encodeCloseFrame(closeCode));
-            socket.end();
-          }
-          cleanupSocket();
-          return;
-        }
-
-        if (opcode === 0x9) {
-          if (!socket.destroyed && socket.writable) {
-            socket.write(encodeWsFrame(0xA, payload));
-          }
-          continue;
-        }
-
-        if (opcode === 0xA) {
-          entry.lastSeenAt = new Date().toISOString();
-          continue;
-        }
-
-        if (opcode === 0x1 || opcode === 0x2) {
-          if (fin) {
-            if (opcode === 0x1) {
-              handleTextMessage(payload.toString("utf8"));
-            }
-          } else {
-            fragOpcode = opcode;
-            fragChunks = [payload];
-          }
-          continue;
-        }
-
-        if (opcode === 0x0 && fragOpcode !== null) {
-          fragChunks.push(payload);
-          if (fin) {
-            const full = Buffer.concat(fragChunks);
-            const completeOpcode = fragOpcode;
-            fragOpcode = null;
-            fragChunks = [];
-            if (completeOpcode === 0x1) {
-              handleTextMessage(full.toString("utf8"));
-            }
-          }
-        }
+        payload.copy(fragments, fragmentBytes);
+      }
+      fragmentBytes = size;
+      if (fin) {
+        if (fragmentOpcode === 1) handleTextMessage(fragments.subarray(0, size));
+        fragments = Buffer.alloc(0);
+        fragmentBytes = fragmentOpcode = 0;
       }
     }
 
-    if (rxBuffer.length > 0) {
-      consumeFrames();
+    function consumeFrames(chunk) {
+      let pos = 0;
+      while (!entry.closed && pos < chunk.length) {
+        if (!frame) {
+          const n = Math.min(headerNeed - headerUsed, chunk.length - pos);
+          chunk.copy(header, headerUsed, pos, pos + n);
+          pos += n;
+          headerUsed += n;
+          if (headerUsed < headerNeed) return;
+          const op = header[0] & 15, fin = Boolean(header[0] & 128), short = header[1] & 127;
+          if (headerNeed === 2) {
+            if ((header[0] & 112) || !(header[1] & 128) || ![0, 1, 2, 8, 9, 10].includes(op) ||
+                (op >= 8 && (!fin || short > 125)) ||
+                (op === 0 && !fragmentOpcode) || ((op === 1 || op === 2) && fragmentOpcode)) {
+              return closeFrame(1002, "Invalid frame");
+            }
+            headerNeed = 6 + (short === 126 ? 2 : short === 127 ? 8 : 0);
+            continue;
+          }
+          const size = short === 126 ? header.readUInt16BE(2) :
+            short === 127 ? Number(header.readBigUInt64BE(2)) : short;
+          if (size > MAX_WS_FRAME_BYTES || (op === 0 && size + fragmentBytes > MAX_WS_FRAME_BYTES)) {
+            return closeFrame(1009, "Message too large");
+          }
+          if ((short === 126 && size < 126) || (short === 127 && size <= 65535)) return closeFrame(1002);
+          frame = { op, fin, size, used: 0, data: null };
+        }
+        const n = Math.min(frame.size - frame.used, chunk.length - pos);
+        if (frame.used === 0 && n === frame.size) {
+          frame.data = chunk.subarray(pos, pos + n);
+        } else if (n) {
+          frame.data ??= Buffer.allocUnsafe(frame.size);
+          chunk.copy(frame.data, frame.used, pos, pos + n);
+        }
+        frame.used += n;
+        pos += n;
+        if (frame.used !== frame.size) return;
+        const mask = headerNeed - 4;
+        for (let i = 0; i < frame.size; i++) frame.data[i] ^= header[mask + (i & 3)];
+        deliver(frame.op, frame.fin, frame.data);
+        frame = null;
+        headerUsed = 0;
+        headerNeed = 2;
+      }
     }
 
-    socket.on("data", (chunk) => {
-      rxBuffer = rxBuffer.length > 0 ? Buffer.concat([rxBuffer, chunk]) : chunk;
-      consumeFrames();
-    });
-
-    socket.on("close", () => cleanupSocket());
-    socket.on("error", () => cleanupSocket());
+    socket.on("end", () => evict(entry));
+    socket.on("close", () => removeEntry(entry, "extension_disconnected"));
+    socket.on("error", () => evict(entry));
+    socket.on("data", consumeFrames);
+    if (head?.length) consumeFrames(head);
   });
 
   const listenResult = await new Promise((resolve, reject) => {
@@ -737,13 +1037,25 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
       server.unref();
     }
 
-    if (extensionDir) {
-      syncExtensionBridgeConfig(extensionDir, {
-        host: BRIDGE_HOST,
-        port: actualPort,
-        secret,
-      });
+    try {
+      if (extensionDir && !syncExtensionBridgeConfig(extensionDir, { host: BRIDGE_HOST, port: actualPort, secret })) {
+        throw new Error("extension_dir_missing");
+      }
+    } catch (err) {
+      await new Promise((resolve) => server.close(resolve));
+      throw err;
     }
+
+    const heartbeat = setInterval(() => {
+      const now = Date.now();
+      for (const entry of sockets) {
+        if (healthy(entry, now) && !entry.pingAt && now - entry.lastSeenAt >= HEARTBEAT_MS) {
+          entry.pingAt = now;
+          writeFrame(entry, encodeWsFrame(9));
+        }
+      }
+    }, HEARTBEAT_MS);
+    heartbeat.unref();
 
     return {
       mode: "leader",
@@ -756,35 +1068,21 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
       async close() {
         if (closed) return;
         closed = true;
-        for (const entry of Array.from(sockets)) {
-          entry.closed = true;
-          for (const rpcId of Array.from(entry.pendingIds)) {
-            settlePending(rpcId, {
-              ok: false,
-              fallbackToUia: true,
-              reason: "hub_closed",
-              completedSteps: 0,
-              steps: [],
-              reads: {},
-              tabs: [],
-            });
-          }
-          try {
-            if (!entry.socket.destroyed && entry.socket.writable) {
-              entry.socket.write(encodeCloseFrame(1001, "Hub closing"));
-            }
-            entry.socket.destroy();
-          } catch {}
-        }
-        sockets.clear();
+        clearInterval(heartbeat);
+        stagedFiles.clear();
+        tabAffinity.clear();
+        for (const entry of sockets) evict(entry, "hub_closed");
+        const done = new Promise((resolve) => server.close(resolve));
         server.closeAllConnections?.();
-        await new Promise((resolve) => server.close(() => resolve()));
+        await done;
       },
     };
   }
 
   let promotedLeader = null;
   let promotionInFlight = null;
+  const active = new Set();
+  peerHandles++;
 
   const peerHandle = {
     mode: "peer",
@@ -795,13 +1093,14 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
       return callWithAutoPromote(
         () =>
           peerHttpRequest({
-            port: targetPort,
+            active, port: targetPort,
             secret,
             method: "GET",
             apiPath: "/api/status",
             timeoutMs: 5000,
           }),
         (leader) => leader.getStatus(),
+        true,
       );
     },
     async listTabs() {
@@ -809,25 +1108,29 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
       return callWithAutoPromote(
         () =>
           peerHttpRequest({
-            port: targetPort,
+            active, port: targetPort,
             secret,
             method: "GET",
             apiPath: "/api/tabs",
             timeoutMs: defaultTimeoutMs + 2000,
           }),
         (leader) => leader.listTabs(),
+        true,
       );
     },
     async execPipeline(req = {}) {
       if (promotedLeader) return promotedLeader.execPipeline(req);
-      const reqTimeout =
+      let reqTimeout =
         Number.isInteger(req?.timeoutMs) && req.timeoutMs > 0
           ? req.timeoutMs
           : defaultTimeoutMs;
+      if (Array.isArray(req?.steps) && req.steps.some((s) => s?.action === "upload_file")) {
+        reqTimeout = Math.max(reqTimeout, 120000);
+      }
       return callWithAutoPromote(
         () =>
           peerHttpRequest({
-            port: targetPort,
+            active, port: targetPort,
             secret,
             method: "POST",
             apiPath: "/api/exec",
@@ -842,7 +1145,7 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
       return callWithAutoPromote(
         () =>
           peerHttpRequest({
-            port: targetPort,
+            active, port: targetPort,
             secret,
             method: "POST",
             apiPath: "/api/reload",
@@ -852,9 +1155,18 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
       );
     },
     async close() {
-      if (promotedLeader) {
-        await promotedLeader.close();
+      if (closed) return;
+      closed = true;
+      for (const req of active) req.destroy(new Error("hub_closed"));
+      if (--peerHandles <= 0) {
+        peerHandles = 0;
+        if (peerAgent) {
+          peerAgent.destroy();
+          peerAgent = null;
+        }
       }
+      if (promotionInFlight) await promotionInFlight.catch(() => {});
+      await promotedLeader?.close();
     },
   };
 
@@ -882,11 +1194,15 @@ async function createLeaderOrPeerHub(opts = {}, remainingPromotions = 1) {
     return promotionInFlight;
   }
 
-  async function callWithAutoPromote(peerFn, leaderFn) {
+  async function callWithAutoPromote(peerFn, leaderFn, readOnly = false) {
+    if (closed) throw new Error("hub_closed");
     try {
       return await peerFn();
     } catch (err) {
-      if (!isConnRefusedError(err) || remainingPromotions <= 0) {
+      if (!closed && readOnly && err.reusedSocket && err.code === "ECONNRESET") {
+        return callWithAutoPromote(peerFn, leaderFn);
+      }
+      if (closed || !isConnRefusedError(err) || remainingPromotions <= 0) {
         throw err;
       }
       const nextHandle = await promoteOnce();

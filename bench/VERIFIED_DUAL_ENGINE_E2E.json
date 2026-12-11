@@ -13,14 +13,64 @@
       "run_steps",
       "run_script"
     ],
-    "top6Bytes": 8678
+    "top6Bytes": 8699
   },
   "engineA_minimized": {
     "ok": true,
     "routeUsed": "extension-background",
-    "outerMs": 514,
-    "totalMs": 510,
+    "outerMs": 167,
+    "totalMs": 163,
     "stepsCount": 8,
+    "steps": [
+      {
+        "idx": 0,
+        "action": "open_url",
+        "ms": 64,
+        "ok": true
+      },
+      {
+        "idx": 1,
+        "action": "click",
+        "ms": 10,
+        "ok": true
+      },
+      {
+        "idx": 2,
+        "action": "click",
+        "ms": 37,
+        "ok": true
+      },
+      {
+        "idx": 3,
+        "action": "type",
+        "ms": 4,
+        "ok": true
+      },
+      {
+        "idx": 4,
+        "action": "click",
+        "ms": 3,
+        "ok": true
+      },
+      {
+        "idx": 5,
+        "action": "click",
+        "ms": 32,
+        "ok": true
+      },
+      {
+        "idx": 6,
+        "action": "wait_text",
+        "ms": 0,
+        "ok": true
+      },
+      {
+        "idx": 7,
+        "action": "read_text",
+        "ms": 1,
+        "ok": true
+      }
+    ],
     "remainedMinimized": true,
     "focusStolen": false,
     "trayTopMost": true,
@@ -28,9 +78,20 @@
     "overlayCount": 0,
     "readSnippet": "cua-fast-win11 Benchmark Portal\n面向对象程序设计（Java）\n进入学堂\n← 返回课程工作台\n面向对象程序设计（Java）\n\n2026 秋季学期 · 计算机学院 · 3.5 学分 / 56 学时\n\n课程详情\n教"
   },
+  "uploadFile_minimized": {
+    "ok": true,
+    "routeUsed": "extension-background",
+    "outerMs": 34,
+    "totalMs": 31,
+    "remainedMinimized": true,
+    "focusStolen": false,
+    "trayTopMost": true,
+    "overlayCount": 0
+  },
   "hybridBoundaryHandoff": {
     "ok": true,
     "triggeredOn": "input[type=file]",
+    "autoBlockedReason": "file_dialog_requires_uia_use_upload_file_step",
     "fallbackToUia": true,
     "reason": "file_dialog_requires_uia",
     "remainedMinimized": true
@@ -38,21 +99,21 @@
   "engineB_uiaFallback": {
     "ok": true,
     "routeUsed": "uia-background-first",
-    "outerMs": 2597,
-    "totalMs": 1406,
+    "outerMs": 1020,
+    "totalMs": 940,
     "steps": [
       {
         "action": "open_url",
-        "els": 29,
+        "els": 31,
         "idx": 0,
-        "ms": 676
+        "ms": 543
       },
       {
         "action": "click",
         "deliveryUsed": "background",
         "els": 29,
         "idx": 1,
-        "ms": 592
+        "ms": 295
       },
       {
         "action": "read_text",

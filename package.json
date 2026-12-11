@@ -1,7 +1,7 @@
 {
   "name": "cua-fast-win11",
-  "version": "1.0.4",
-  "description": "Built for Google Antigravity on Windows 11: dual-engine browser and UIA automation MCP bridging a silent MV3 browser extension with cua-driver --no-overlay, 1-call run_browser_pipeline, and >8.5 KB spill protection.",
+  "version": "2.0.0",
+  "description": "Windows 11 automation MCP for Codex, Antigravity, and other clients. Batch background Chrome and Edge actions with native Windows UI Automation fallback.",
   "homepage": "https://github.com/4444wjt/cua-fast-win11",
   "repository": {
     "type": "git",
@@ -11,7 +11,9 @@
     "url": "https://github.com/4444wjt/cua-fast-win11/issues"
   },
   "files": [
-    "extension/",
+    "extension/background.js",
+    "extension/bridge-config.example.json",
+    "extension/manifest.json",
     "rules/",
     "skills/",
     "src/",
@@ -34,7 +36,9 @@
     "setup": "node scripts/setup-extension.mjs",
     "hub": "node scripts/run-bridge-hub.mjs",
     "bench:server": "node bench/portal_server.mjs",
-    "audit": "node scripts/sanitize_audit.mjs"
+    "audit": "node scripts/sanitize_audit.mjs",
+    "sync": "node scripts/sync_clients.mjs --check",
+    "sync:apply": "node scripts/sync_clients.mjs --apply"
   },
   "keywords": [
     "antigravity",

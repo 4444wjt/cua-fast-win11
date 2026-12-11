@@ -1,8 +1,8 @@
 {
   "name": "cua-fast-win11",
   "displayName": "Cua Fast Win11",
-  "version": "1.0.4",
-  "description": "Built for Google Antigravity on Windows 11: dual-engine browser and UIA automation MCP bridging a silent MV3 browser extension with cua-driver --no-overlay, 1-call run_browser_pipeline, and >8.5 KB spill protection.",
+  "version": "2.0.0",
+  "description": "Windows 11 automation MCP for Codex, Antigravity, and other clients. Batch background Chrome and Edge actions with native Windows UI Automation fallback.",
   "license": "MIT",
   "keywords": [
     "antigravity",
@@ -17,13 +17,14 @@
   "suggestedPrompts": [
     "Inspect the open Windows 11 browser tab and complete the multi-step workflow in one call",
     "Read the main page content cleanly without taking full-screen screenshots",
-    "Hand off from a web file input to the native Windows 11 file picker dialog"
+    "Upload a file to a connected browser tab in the background, or hand off a native window to Windows UI Automation"
   ],
   "mcpServers": {
     "cua-fast-win11": {
       "command": "node",
       "args": [
         "${PLUGIN_ROOT}/src/mcp-spill-proxy.mjs",
+        "--lazy-child",
         "--no-overlay",
         "--grant",
         "existing-profile"

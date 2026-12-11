@@ -1,4 +1,9 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 const PS_TIMEOUT_MS = 4500;
 
@@ -20,6 +25,9 @@ const WIN32_TYPE_DEF = [
   '  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();',
   '  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool f);',
   '  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);',
+  '  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }',
+  '  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);',
+  '  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);',
   "}",
 ].join("\n");
 
@@ -88,6 +96,191 @@ function runPowerShellJson(psBody, timeoutMs = PS_TIMEOUT_MS) {
   return null;
 }
 
+const helperSource = new URL("./win32-guard.cs", import.meta.url);
+const exeName = "cua-win32-guard-v1.exe";
+const routeChannel = channel("cua-fast-win11.win32-guard.route");
+const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+const sleepArray = new Int32Array(new SharedArrayBuffer(4));
+const sleepMs = (ms) => Atomics.wait(sleepArray, 0, 0, ms);
+let cachedBuild, pipePrefix, resolvedPipeName;
+
+function nativeBuild() {
+  const { mtimeNs, size } = fs.statSync(helperSource, { bigint: true });
+  if (cachedBuild?.mtimeNs !== mtimeNs || cachedBuild.size !== size) {
+    const source = fs.readFileSync(helperSource, "utf8");
+    cachedBuild = { source, hash: sha256(source), mtimeNs, size };
+  }
+  return cachedBuild;
+}
+
+function ensureCompiled({ source, hash }) {
+  const bin = path.join(process.env.LOCALAPPDATA, "cua-fast-win11", "bin");
+  const exe = path.join(bin, exeName), stamp = exe + ".sha256";
+  function current() {
+    try {
+      return fs.readFileSync(stamp, "utf8") === hash + ":" + sha256(fs.readFileSync(exe));
+    } catch { return false; }
+  }
+  if (current()) return exe;
+  fs.mkdirSync(bin, { recursive: true });
+  const stage = fs.mkdtempSync(path.join(bin, ".guard-build-"));
+  const cs = path.join(stage, "guard.cs"), built = path.join(stage, exeName);
+  const stagedStamp = path.join(stage, "stamp");
+  try {
+    fs.writeFileSync(cs, source.replace('"__CUA_SOURCE_SHA256__"', JSON.stringify(hash)), "utf8");
+    const csc = path.join(process.env.SystemRoot, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+    const res = spawnSync(csc, ["/nologo", "/optimize+", "/target:exe", "/r:System.Runtime.Serialization.dll",
+      "/out:" + built, cs], { windowsHide: true, timeout: 10000, encoding: "utf8" });
+    if (res.error || res.status !== 0) throw new Error("guard_compile_failed");
+    fs.writeFileSync(stagedStamp, hash + ":" + sha256(fs.readFileSync(built)));
+    try {
+      fs.renameSync(built, exe);
+      fs.renameSync(stagedStamp, stamp);
+    } catch (err) {
+      if (!current()) throw err; // another cold client can publish the same revision first
+    }
+    return exe;
+  } finally {
+    // Only these three uniquely staged files are ours; never remove a shared bin directory.
+    for (const file of [cs, built, stagedStamp]) fs.rmSync(file, { force: true });
+    fs.rmdirSync(stage);
+  }
+}
+
+function pipeCall(name, json) {
+  let fd = null;
+  let lastOpenErr;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      fd = fs.openSync("\\\\.\\pipe\\" + name, "r+");
+      break;
+    } catch (err) {
+      lastOpenErr = err;
+      if (err?.code === "EBUSY" && attempt < 3) {
+        sleepMs(6);
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (fd === null) throw lastOpenErr || new Error("guard_pipe_open");
+  let wrote = false;
+  try {
+    const line = Buffer.from(json + "\n");
+    for (let pos = 0; pos < line.length;) {
+      const n = fs.writeSync(fd, line, pos, line.length - pos, null);
+      if (!n) throw new Error("guard_pipe_write");
+      pos += n;
+    }
+    wrote = true;
+    const chunks = [];
+    let total = 0;
+    const chunk = Buffer.allocUnsafe(4096);
+    while (total < 65536) {
+      const n = fs.readSync(fd, chunk, 0, Math.min(chunk.length, 65536 - total), null);
+      if (!n) break;
+      const lf = chunk.subarray(0, n).indexOf(10);
+      if (lf !== -1) {
+        chunks.push(Buffer.from(chunk.subarray(0, lf)));
+        return JSON.parse(Buffer.concat(chunks, total + lf).toString("utf8"));
+      }
+      chunks.push(Buffer.from(chunk.subarray(0, n)));
+      total += n;
+    }
+    const err = new Error("guard_pipe_incomplete");
+    err.afterWrite = wrote;
+    throw err;
+  } catch (err) {
+    if (err && typeof err === "object" && err.afterWrite === undefined) {
+      err.afterWrite = wrote;
+    }
+    throw err;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function nativeReply(route, op, reply) {
+  // Transport errors and private protocol messages must never escape as a public guard result.
+  const valid = op === "probe" ? typeof reply?.foregroundHwnd === "number" : typeof reply?.ok === "boolean";
+  if (!valid) throw new Error("guard_invalid_reply");
+  if (reply && typeof reply === "object") delete reply.desktopTag;
+  if (routeChannel.hasSubscribers) routeChannel.publish(route);
+  return reply;
+}
+
+function runGuardJson(request, psBody, timeoutMs = PS_TIMEOUT_MS) {
+  if (process.env.CUA_WIN32_PS_FALLBACK !== "1") {
+    try {
+      const build = nativeBuild();
+      pipePrefix ??= "cua-win32-guard-" + os.userInfo().username.replace(/[^a-z0-9_-]/gi, "_") + "-v1";
+      const json = JSON.stringify({ ...request, build: build.hash, timeoutMs });
+      if (resolvedPipeName) {
+        let pipeDispatched = false;
+        try {
+          pipeDispatched = true;
+          const reply = pipeCall(resolvedPipeName, json);
+          if (!reply?.guardStale) return nativeReply("pipe", request.op, reply);
+          resolvedPipeName = undefined;
+          pipeDispatched = false;
+        } catch (err) {
+          resolvedPipeName = undefined;
+          if ((err?.afterWrite || (pipeDispatched && err?.message === "guard_invalid_reply")) && request.op !== "probe") {
+            return { ok: false, reason: "guard_pipe_post_write_eof" };
+          }
+          if (err?.code !== "ENOENT" && err?.code !== "EBUSY" && err?.code !== "EPIPE") throw err;
+        }
+      }
+      const exe = ensureCompiled(build);
+      const res = spawnSync(exe, ["--once", Buffer.from(json).toString("base64")], {
+        windowsHide: true, encoding: "utf8", timeout: timeoutMs, maxBuffer: 4096,
+      });
+      if (res.error || res.status !== 0) {
+        if (request.op !== "probe" && res.error?.code === "ETIMEDOUT") {
+          return { ok: false, reason: "guard_once_timeout" };
+        }
+        throw new Error("guard_once_failed");
+      }
+      const onceReply = JSON.parse(res.stdout);
+      const tag = typeof onceReply?.desktopTag === "string" && onceReply.desktopTag ? onceReply.desktopTag : "default";
+      const targetPipe = pipePrefix + "-" + tag;
+      const warmProbe = JSON.stringify({ op: "probe", hwnd: 0, build: build.hash, timeoutMs: 500 });
+      let pipeReady = false;
+      let pipeBusy = false;
+      try {
+        const probeReply = pipeCall(targetPipe, warmProbe);
+        if (!probeReply?.guardStale) pipeReady = true;
+      } catch (err) {
+        if (err?.code === "EBUSY") pipeBusy = true;
+      }
+      if (!pipeReady) {
+        if (!pipeBusy) {
+          const child = spawn(exe, ["--daemon", targetPipe], { windowsHide: true, detached: true, stdio: "ignore" });
+          child.on("error", () => {});
+          child.unref();
+        }
+        for (let elapsed = 0; elapsed < 250; elapsed += 8) {
+          sleepMs(8);
+          try {
+            const probeReply = pipeCall(targetPipe, warmProbe);
+            if (!probeReply?.guardStale) {
+              pipeReady = true;
+              break;
+            }
+          } catch {}
+        }
+      }
+      if (pipeReady) resolvedPipeName = targetPipe;
+      return nativeReply("once", request.op, onceReply);
+    } catch {
+      // Missing compiler/source, denied execution, broken pipe, timeout, etc.: use original implementation.
+    }
+  }
+  const reply = runPowerShellJson(psBody, timeoutMs);
+  if (reply && routeChannel.hasSubscribers) routeChannel.publish("powershell");
+  return reply;
+}
+
 function normalizeHwnd(val) {
   const num = Number(val);
   return Number.isFinite(num) && num > 0 ? Math.trunc(num) : 0;
@@ -95,7 +288,7 @@ function normalizeHwnd(val) {
 
 /**
  * Probe current Win11 foreground window, optional target window, Shell_TrayWnd topmost state,
- * and visible Cua.AgentCursorOverlay count in a single hidden PowerShell call.
+ * and visible Cua.AgentCursorOverlay count without changing desktop state.
  */
 export function probeDesktopStateSync(targetHwnd = 0) {
   const tHwnd = normalizeHwnd(targetHwnd);
@@ -109,6 +302,9 @@ export function probeDesktopStateSync(targetHwnd = 0) {
     trayExHex: "0x0",
     trayTopMost: false,
     overlayCount: 0,
+    hasCursor: false,
+    cursorX: 0,
+    cursorY: 0,
   };
   if (process.platform !== "win32") return fallback;
 
@@ -129,6 +325,10 @@ $ov = [IntPtr]::Zero
 while (($ov = [CuaFastWin32Guard]::FindWindowEx([IntPtr]::Zero, $ov, "Cua.AgentCursorOverlay", $null)) -ne [IntPtr]::Zero) {
   if ([CuaFastWin32Guard]::IsWindowVisible($ov)) { $ovCount++ }
 }
+$pt = New-Object CuaFastWin32Guard+POINT
+$hasCur = [CuaFastWin32Guard]::GetCursorPos([ref]$pt)
+$curX = if ($hasCur) { [int]$pt.X } else { 0 }
+$curY = if ($hasCur) { [int]$pt.Y } else { 0 }
 Write-Output (@{
   foregroundHwnd = $fg
   targetHwnd = [long]${tHwnd}
@@ -139,11 +339,15 @@ Write-Output (@{
   trayExHex = $exHex
   trayTopMost = $topMost
   overlayCount = $ovCount
+  hasCursor = $hasCur
+  cursorX = $curX
+  cursorY = $curY
 } | ConvertTo-Json -Compress)
 `.trim();
 
-  const parsed = runPowerShellJson(psBody);
+  const parsed = runGuardJson({ op: "probe", hwnd: tHwnd }, psBody);
   if (!parsed || typeof parsed !== "object") return fallback;
+  const hasCursor = Boolean(parsed.hasCursor);
   return {
     foregroundHwnd: Number(parsed.foregroundHwnd) || 0,
     targetHwnd: tHwnd,
@@ -154,6 +358,9 @@ Write-Output (@{
     trayExHex: typeof parsed.trayExHex === "string" ? parsed.trayExHex : "0x0",
     trayTopMost: Boolean(parsed.trayTopMost),
     overlayCount: Number(parsed.overlayCount) || 0,
+    hasCursor,
+    cursorX: hasCursor && Number.isFinite(Number(parsed.cursorX)) ? Math.trunc(Number(parsed.cursorX)) : 0,
+    cursorY: hasCursor && Number.isFinite(Number(parsed.cursorY)) ? Math.trunc(Number(parsed.cursorY)) : 0,
   };
 }
 
@@ -236,7 +443,7 @@ Write-Output (@{
 } | ConvertTo-Json -Compress)
 `.trim();
 
-  const parsed = runPowerShellJson(psBody, timeoutMs);
+  const parsed = runGuardJson({ op: "unocclude", hwnd: target, restoreIfMinimized }, psBody, timeoutMs);
   if (!parsed || typeof parsed !== "object") {
     return {
       ok: false,
@@ -254,12 +461,19 @@ Write-Output (@{
  * Hide any visible Cua.AgentCursorOverlay windows, heal Shell_TrayWnd WS_EX_TOPMOST if stripped,
  * and restore foreground focus to prevFgHwnd when it remains a valid visible non-minimized window.
  */
-export function restoreForegroundAndHealTraySync(prevFgHwnd = 0) {
+export function restoreForegroundAndHealTraySync(prevFgHwnd = 0, opts = {}) {
   const prev = normalizeHwnd(prevFgHwnd);
+  const restoreCursor =
+    Boolean(opts?.restoreCursor) &&
+    Number.isFinite(Number(opts?.prevCursorX)) &&
+    Number.isFinite(Number(opts?.prevCursorY));
+  const prevCursorX = restoreCursor ? Math.trunc(Number(opts.prevCursorX)) : 0;
+  const prevCursorY = restoreCursor ? Math.trunc(Number(opts.prevCursorY)) : 0;
   const fallback = {
     ok: false,
     prevFgHwnd: prev,
     restored: false,
+    cursorRestored: false,
     overlaysHidden: 0,
     taskbarRestored: false,
     taskbarTopMost: false,
@@ -276,11 +490,18 @@ while (($ov = [CuaFastWin32Guard]::FindWindowEx([IntPtr]::Zero, $ov, "Cua.AgentC
     $ovHidden++
   }
 }
+if (${restoreCursor ? "$true" : "$false"}) {
+  [void][CuaFastWin32Guard]::SetCursorPos(${prevCursorX}, ${prevCursorY})
+}
 $restored = $false
 $prev = [IntPtr]${prev}
 if (${prev} -gt 0 -and [CuaFastWin32Guard]::IsWindow($prev) -and [CuaFastWin32Guard]::IsWindowVisible($prev) -and -not [CuaFastWin32Guard]::IsIconic($prev)) {
   $restored = Invoke-ForceForeground $prev
   Start-Sleep -Milliseconds 60
+}
+$cursorRestored = $false
+if (${restoreCursor ? "$true" : "$false"}) {
+  $cursorRestored = [CuaFastWin32Guard]::SetCursorPos(${prevCursorX}, ${prevCursorY})
 }
 $tr = [CuaFastWin32Guard]::FindWindowEx([IntPtr]::Zero, [IntPtr]::Zero, "Shell_TrayWnd", $null)
 $trayRestored = $false
@@ -300,6 +521,7 @@ Write-Output (@{
   ok = $true
   prevFgHwnd = [long]${prev}
   restored = $restored
+  cursorRestored = $cursorRestored
   nowFg = [CuaFastWin32Guard]::GetForegroundWindow().ToInt64()
   overlaysHidden = $ovHidden
   taskbarRestored = $trayRestored
@@ -308,7 +530,16 @@ Write-Output (@{
 } | ConvertTo-Json -Compress)
 `.trim();
 
-  const parsed = runPowerShellJson(psBody, PS_TIMEOUT_MS);
+  const parsed = runGuardJson(
+    {
+      op: "restore",
+      prevFgHwnd: prev,
+      restoreCursor,
+      prevCursorX,
+      prevCursorY,
+    },
+    psBody,
+  );
   if (!parsed || typeof parsed !== "object") return fallback;
   return parsed;
 }

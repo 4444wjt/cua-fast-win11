@@ -15,6 +15,22 @@ const MAX_INLINE_FRAME_BYTES = 8500;
 const SPILL_MAX_FILES = 20;
 const SPILL_FILE_RE = /^cua-spill-(\d+)-[^\\/]+\.(?:txt|json)$/;
 const CHILD_RPC_TIMEOUT_MS = 45000;
+const PROXY_VERSION = "2.0.0";
+const PARENT_ONLY_FLAG_RE = /^--(browser-only|compact|lazy-child|eager-child)(?:=(.*))?$/i;
+
+const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set([
+  "2024-11-05",
+  "2025-03-26",
+  "2025-06-18",
+  "2025-11-25",
+]);
+
+export function negotiateMcpProtocolVersion(requested) {
+  const v = typeof requested === "string" ? requested.trim() : "";
+  if (!v) return "2024-11-05";
+  if (SUPPORTED_MCP_PROTOCOL_VERSIONS.has(v)) return v;
+  return v > "2025-11-25" ? "2025-11-25" : "2024-11-05";
+}
 
 export const EAGER_TOOL_ORDER = [
   "run_browser_pipeline",
@@ -26,17 +42,18 @@ export const EAGER_TOOL_ORDER = [
 ];
 
 /**
- * Proxy-provided dual-engine browser tool (< 650 B schema).
+ * Proxy-provided dual-engine browser tool (< 650 B schema, DSH JSON-Schema subset safe).
  * Routes to Engine A (zero-focus WebSocket extension) or falls back to Engine B
  * (Win11 UIA background-first + focus restore + taskbar heal).
  */
 export const RUN_BROWSER_PIPELINE_TOOL = {
   name: "run_browser_pipeline",
   description:
-    "Run Chrome/Edge steps in 1 call via zero-focus MV3 bridge or Win11 UIA fallback with focus restore.",
+    "Run Chrome/Edge steps + upload_file via zero-focus MV3 or UIA.",
   inputSchema: {
     type: "object",
     required: ["steps"],
+    additionalProperties: true,
     properties: {
       steps: { type: "array", items: { type: "object" } },
       mode: { type: "string", enum: ["auto", "extension", "uia"] },
@@ -52,6 +69,122 @@ export const RUN_BROWSER_PIPELINE_TOOL = {
     },
   },
 };
+
+export const COMPACT_EAGER_TOOLS = [
+  RUN_BROWSER_PIPELINE_TOOL,
+  {
+    name: "list_windows",
+    description: "List windows (pid, window_id HWND, app_name, title, bounds, minimized).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        app: { type: "string", description: "App filter." },
+        on_screen_only: { type: "boolean", description: "Visible only." },
+        pid: { type: "integer", description: "PID filter." },
+        session: { type: "string", description: "Session." },
+      },
+    },
+  },
+  {
+    name: "get_window_state",
+    description: "Inspect UIA tree (row [N] -> element_token) + optional screenshot.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: true,
+      properties: {
+        pid: { type: "integer", description: "Target PID." },
+        window_id: { type: "integer", description: "Target HWND." },
+        query: { type: "string", description: "Filter (a|b)." },
+        include_accessibility_tree: { type: "boolean", description: "Walk UIA tree." },
+        include_screenshot: { type: "boolean", description: "Capture PNG." },
+        max_elements: { type: "integer", description: "Max UIA nodes." },
+        since: { type: "string", description: "snapshot_id or latest." },
+        full_output: { type: "boolean", description: "Bypass 8.5KB spill." },
+      },
+    },
+  },
+  {
+    name: "verify_state",
+    description: "Verify 1-8 AND predicates on one window.",
+    inputSchema: {
+      type: "object",
+      required: ["expect"],
+      additionalProperties: true,
+      properties: {
+        expect: { type: "object", additionalProperties: true, description: "1-8 AND predicates." },
+        pid: { type: "integer", description: "Target PID." },
+        window_id: { type: "integer", description: "Target HWND." },
+        timeout_ms: { type: "integer", description: "Wait ms (5000)." },
+        include_screenshot: { type: "boolean", description: "Final PNG." },
+      },
+    },
+  },
+  {
+    name: "run_steps",
+    description: "Run 1-64 UI steps in order with optional wait_for/expect/observe.",
+    inputSchema: {
+      type: "object",
+      required: ["steps"],
+      additionalProperties: true,
+      properties: {
+        steps: {
+          type: "array",
+          items: { type: "object", additionalProperties: true },
+          description: "Ordered steps.",
+        },
+        pid: { type: "integer", description: "Default PID." },
+        window_id: { type: "integer", description: "Default HWND." },
+        app: { type: "string", description: "Default app." },
+        window: { type: "string", description: "Title filter." },
+        delivery_mode: { type: "string", description: "Delivery mode." },
+        foreground_fallback: { type: "boolean", description: "Foreground fallback." },
+      },
+    },
+  },
+  {
+    name: "run_script",
+    description:
+      "Run async JS (`await`, `return` JSON) using `cua` (`fastExt.*` auto-injected; `/* @unocclude:<hwnd> */`).",
+    inputSchema: {
+      type: "object",
+      required: ["script"],
+      additionalProperties: false,
+      properties: {
+        script: { type: "string", description: "Async JS returning JSON." },
+        max_calls: { type: "integer", description: "Max calls (100)." },
+        timeout_ms: { type: "integer", description: "Wall limit ms (30000)." },
+        session: { type: "string", description: "Session." },
+      },
+    },
+  },
+];
+
+function parseBoolFlagVal(raw) {
+  if (raw === undefined || raw === "") return true;
+  const norm = String(raw).trim().toLowerCase();
+  return !(norm === "0" || norm === "false" || norm === "no" || norm === "off");
+}
+
+export function parseProxyModeFlags(argv = process.argv.slice(2)) {
+  let browserOnly = false;
+  let compact = false;
+  let explicitLazy = null;
+  let eagerChild = false;
+  for (const arg of Array.isArray(argv) ? argv : []) {
+    const m = PARENT_ONLY_FLAG_RE.exec(String(arg || ""));
+    if (!m) continue;
+    const name = m[1].toLowerCase();
+    const val = parseBoolFlagVal(m[2]);
+    if (name === "browser-only") browserOnly = val;
+    else if (name === "compact") compact = val;
+    else if (name === "lazy-child") explicitLazy = val;
+    else if (name === "eager-child") eagerChild = val;
+  }
+  const toolMode = browserOnly ? "browser-only" : compact ? "compact" : "full";
+  const lazyChild = eagerChild ? false : explicitLazy !== null ? explicitLazy : toolMode !== "full";
+  return { toolMode, lazyChild, browserOnly, compact, eagerChild };
+}
 
 /**
  * Concise description overrides for the 5 child eager tools.
@@ -141,6 +274,40 @@ const EAGER_SCHEMA_DIET = {
 
 const UNOCCLUDE_DIRECTIVE_RE = /\/\*\s*@unocclude:(\d+)\s*\*\//;
 const FAST_EXT_USED_RE = /\bfastExt\s*(?:\?\.|\.|\[)/;
+const FOREGROUND_SCRIPT_RE = /["'`]foreground["'`]|\bforeground_fallback\b|@restore-focus/i;
+const FOREGROUND_DIRECT_TOOLS = new Set([
+  "click",
+  "double_click",
+  "right_click",
+  "drag",
+  "move_cursor",
+  "press_key",
+  "hotkey",
+  "type_text",
+  "set_value",
+  "scroll",
+  "run_steps",
+]);
+
+export function shouldAutoRestoreFocus(toolName, args) {
+  if (!args || typeof args !== "object") return false;
+  if (toolName === "run_script" && typeof args.script === "string") {
+    if (args.script.includes("@no-restore-focus")) return false;
+    return (
+      UNOCCLUDE_DIRECTIVE_RE.test(args.script) ||
+      FAST_EXT_USED_RE.test(args.script) ||
+      FOREGROUND_SCRIPT_RE.test(args.script)
+    );
+  }
+  if (FOREGROUND_DIRECT_TOOLS.has(toolName)) {
+    if (String(args.delivery_mode || "").toLowerCase() === "foreground") return true;
+    if (Boolean(args.foreground_fallback)) return true;
+    if (toolName === "run_steps" && Array.isArray(args.steps)) {
+      return /["']foreground["']|"foreground_fallback"\s*:\s*true/i.test(JSON.stringify(args.steps));
+    }
+  }
+  return false;
+}
 
 export const FAST_EXT_PRELUDE = `
 const fastExt = (() => {
@@ -189,10 +356,10 @@ const fastExt = (() => {
   }
   function descClickables(nodes, root) {
     const out = [], q = [...root.children];
-    while (q.length > 0) {
-      const c = nodes[q.shift()]; if (!c) continue;
+    for (let qi = 0; qi < q.length; qi++) {
+      const c = nodes[q[qi]]; if (!c) continue;
       if (isClickable(c)) out.push(c);
-      for (const ch of c.children) q.push(ch);
+      for (let ci = 0; ci < c.children.length; ci++) q.push(c.children[ci]);
     }
     return out;
   }
@@ -537,7 +704,7 @@ export function getDefaultCuaBin() {
   return path.join(localAppData, "Programs", "Cua", "cua-driver", "bin", "cua-driver.exe");
 }
 
-export function getSpawnArgs() {
+export function getSpawnArgs(argv = process.argv.slice(2)) {
   const rawTestArgs = getEnvCaseInsensitive("CUA_DRIVER_TEST_ARGS_JSON")?.trim();
   if (rawTestArgs) {
     const parsed = JSON.parse(rawTestArgs);
@@ -546,7 +713,7 @@ export function getSpawnArgs() {
     }
     return parsed;
   }
-  const passArgs = process.argv.slice(2);
+  const passArgs = (Array.isArray(argv) ? argv : []).filter((a) => !PARENT_ONLY_FLAG_RE.test(String(a || "")));
   const wantOverlay = getEnvCaseInsensitive("CUA_DRIVER_OVERLAY")?.trim() === "1";
   const hasOverlayFlag = passArgs.some((a) => a === "--no-overlay" || a.startsWith("--cursor"));
   return wantOverlay || hasOverlayFlag ? ["mcp", ...passArgs] : ["mcp", "--no-overlay", ...passArgs];
@@ -610,7 +777,13 @@ function applySchemaDiet(tool) {
   };
 }
 
-export function transformToolsListResult(result) {
+export function transformToolsListResult(result, toolMode = "full") {
+  if (toolMode === "browser-only") {
+    return { ...(result && typeof result === "object" ? result : {}), tools: [RUN_BROWSER_PIPELINE_TOOL] };
+  }
+  if (toolMode === "compact") {
+    return { ...(result && typeof result === "object" ? result : {}), tools: COMPACT_EAGER_TOOLS };
+  }
   const tools = Array.isArray(result?.tools) ? result.tools : [];
   const byName = new Map();
   for (const tool of tools) {
@@ -819,22 +992,30 @@ export function maybeSpillToolResult(msg) {
 
   // Binary search the longest valid code-point prefix whose JSON-RPC line fits <= 8500 UTF-8 bytes.
   const boundaries = collectCodePointBoundaries(fullPayload, MAX_INLINE_FRAME_BYTES);
+  const emptyFrameBytes = Buffer.byteLength(JSON.stringify(buildMsg("")) + "\n", "utf8");
+  const sliceBudget = MAX_INLINE_FRAME_BYTES - emptyFrameBytes;
   let lo = 0;
   let hi = boundaries.length - 1;
   let bestIdx = 0;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const candidate = buildMsg(fullPayload.slice(0, boundaries[mid]));
-    const bytes = Buffer.byteLength(JSON.stringify(candidate) + "\n", "utf8");
-    if (bytes <= MAX_INLINE_FRAME_BYTES) {
-      bestIdx = mid;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
+  if (sliceBudget > 0) {
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const escapedSliceBytes =
+        Buffer.byteLength(JSON.stringify(fullPayload.slice(0, boundaries[mid])), "utf8") - 2;
+      if (escapedSliceBytes <= sliceBudget) {
+        bestIdx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
     }
   }
 
   let outMsg = buildMsg(fullPayload.slice(0, boundaries[bestIdx]));
+  while (bestIdx > 0 && Buffer.byteLength(JSON.stringify(outMsg) + "\n", "utf8") > MAX_INLINE_FRAME_BYTES) {
+    bestIdx--;
+    outMsg = buildMsg(fullPayload.slice(0, boundaries[bestIdx]));
+  }
   if (Buffer.byteLength(JSON.stringify(outMsg) + "\n", "utf8") > MAX_INLINE_FRAME_BYTES) {
     delete baseResult.structuredContent;
     outMsg = buildMsg(fullPayload.slice(0, boundaries[bestIdx]));
@@ -974,15 +1155,33 @@ function parseRunScriptResult(res) {
 function main() {
   const binPath = getDefaultCuaBin();
   const spawnArgs = getSpawnArgs();
+  const modeFlags = parseProxyModeFlags();
 
-  const child = spawn(binPath, spawnArgs, {
-    stdio: ["pipe", "pipe", "pipe"],
-    windowsHide: true,
-  });
+  const STATE_STOPPED = "STOPPED";
+  const STATE_STARTING = "STARTING";
+  const STATE_READY = "READY";
+  const STATE_STOPPING = "STOPPING";
+  const STATE_CLOSED = "CLOSED";
+
+  let childState = STATE_STOPPED;
+  let eagerBootPending = !modeFlags.lazyChild;
+  let childAttemptId = 0;
+  let childProc = null;
+  let childReadyPromise = null;
+  let clientInitParams = null;
+  let stdinEnded = false;
+  let activeLocalOps = 0;
 
   const pendingRequests = new Map();
   const internalPending = new Map();
   const toolSchemaMeta = new Map();
+  for (const tool of COMPACT_EAGER_TOOLS) {
+    toolSchemaMeta.set(tool.name, {
+      hasFullOutput: Boolean(tool.inputSchema?.properties?.full_output),
+      additionalProperties: tool.inputSchema?.additionalProperties,
+    });
+  }
+  const internalIdPrefix = `__cua_fast_int_${crypto.randomBytes(6).toString("hex")}_`;
   let internalSeq = 0;
   let shuttingDown = false;
   let killTimer = null;
@@ -1019,14 +1218,23 @@ function main() {
     return await bridgeHubPromise;
   }
 
-  function writeToChild(line) {
-    if (child.stdin.destroyed || !child.stdin.writable) return;
-    child.stdin.write(`${line}\n`);
+  function writeLineTo(proc, line) {
+    if (!proc || !proc.stdin || proc.stdin.destroyed || !proc.stdin.writable) return false;
+    proc.stdin.write(`${line}\n`);
+    return true;
   }
 
   function writeToClient(line) {
     if (process.stdout.destroyed || !process.stdout.writable) return;
     process.stdout.write(`${line}\n`);
+  }
+
+  function sendRpcResult(msgId, result) {
+    writeToClient(JSON.stringify({ jsonrpc: "2.0", id: msgId, result }));
+  }
+
+  function sendRpcError(msgId, code, message) {
+    writeToClient(JSON.stringify({ jsonrpc: "2.0", id: msgId, error: { code, message: String(message) } }));
   }
 
   function sendToolResultToClient(msgId, payload, { isError = false, fullOutput = false } = {}) {
@@ -1050,36 +1258,388 @@ function main() {
     writeToClient(JSON.stringify(baseMsg));
   }
 
-  function callChildTool(toolName, toolArgs, timeoutMs = CHILD_RPC_TIMEOUT_MS) {
-    if (shuttingDown || child.stdin.destroyed || !child.stdin.writable) {
-      return Promise.reject(new Error(`Child unavailable for ${toolName}`));
+  function rejectPendingForProc(proc, reason) {
+    for (const [key, entry] of Array.from(internalPending.entries())) {
+      if (!proc || entry.proc === proc) {
+        internalPending.delete(key);
+        clearTimeout(entry.timer);
+        entry.reject(new Error(reason));
+      }
     }
-    const internalId = `__cua_fast_int_${++internalSeq}`;
+    for (const [key, req] of Array.from(pendingRequests.entries())) {
+      if (!proc || req.proc === proc) {
+        pendingRequests.delete(key);
+        if (req.msgId !== undefined && req.msgId !== null && !process.stdout.destroyed) {
+          sendRpcError(req.msgId, -32603, reason);
+        }
+      }
+    }
+  }
+
+  function sendInternalRpcTo(proc, method, params = {}, timeoutMs = CHILD_RPC_TIMEOUT_MS) {
+    if (!proc || !proc.stdin || proc.stdin.destroyed || !proc.stdin.writable) {
+      return Promise.reject(new Error(`Child unavailable for ${method}`));
+    }
+    const internalId = `${internalIdPrefix}${++internalSeq}`;
     const key = makeMsgKey(internalId);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         internalPending.delete(key);
-        reject(new Error(`Child RPC timeout for ${toolName}`));
+        reject(new Error(`Child RPC timeout for ${method}`));
       }, timeoutMs);
       timer.unref?.();
-      internalPending.set(key, { resolve, reject, timer, toolName });
-      writeToChild(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: internalId,
-          method: "tools/call",
-          params: { name: toolName, arguments: toolArgs },
-        }),
-      );
+      internalPending.set(key, { resolve, reject, timer, toolName: method, proc });
+      writeLineTo(proc, JSON.stringify({ jsonrpc: "2.0", id: internalId, method, params }));
     });
   }
 
-  function rejectAllInternal(reason) {
-    for (const [key, entry] of Array.from(internalPending.entries())) {
-      internalPending.delete(key);
-      clearTimeout(entry.timer);
-      entry.reject(new Error(reason));
+  async function callChildTool(toolName, toolArgs, timeoutMs = CHILD_RPC_TIMEOUT_MS, requestMeta = undefined) {
+    const proc = await ensureChildReady();
+    if (shuttingDown || !proc || proc.stdin.destroyed || !proc.stdin.writable) {
+      throw new Error(`Child unavailable for ${toolName}`);
     }
+    const params = { name: toolName, arguments: toolArgs };
+    if (requestMeta !== undefined) {
+      params._meta = requestMeta;
+    }
+    return await sendInternalRpcTo(proc, "tools/call", params, timeoutMs);
+  }
+
+  function handleChildStdoutLine(proc, attemptId, line) {
+    if (attemptId !== childAttemptId) return;
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      if (String(line || "").trim()) {
+        process.stderr.write(`[mcp-spill-proxy] child stdout (non-JSON): ${line}\n`);
+      }
+      return;
+    }
+
+    if (msg && typeof msg === "object" && !msg.method && msg.id !== undefined && msg.id !== null) {
+      const key = makeMsgKey(msg.id);
+
+      const intReq = internalPending.get(key);
+      if (intReq) {
+        internalPending.delete(key);
+        clearTimeout(intReq.timer);
+        if (msg.error) {
+          intReq.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+        } else {
+          intReq.resolve(msg.result);
+        }
+        return;
+      }
+
+      const req = pendingRequests.get(key);
+      if (req) pendingRequests.delete(key);
+
+      if (req?.method === "initialize" && !msg.error && msg.result && typeof msg.result === "object") {
+        const outMsg = {
+          ...msg,
+          result: {
+            ...msg.result,
+            protocolVersion: negotiateMcpProtocolVersion(msg.result.protocolVersion),
+          },
+        };
+        writeToClient(JSON.stringify(outMsg));
+        maybeFinishOnStdinEnd();
+        return;
+      }
+
+      if (req?.method === "tools/list" && !msg.error && Array.isArray(msg.result?.tools)) {
+        for (const tool of msg.result.tools) {
+          if (tool && typeof tool.name === "string") {
+            toolSchemaMeta.set(tool.name, {
+              hasFullOutput: Boolean(tool.inputSchema?.properties?.full_output),
+              additionalProperties: tool.inputSchema?.additionalProperties,
+            });
+          }
+        }
+        bridgeHubPromise
+          .catch(() => null)
+          .finally(() => {
+            const outMsg = {
+              ...msg,
+              result: transformToolsListResult(msg.result, modeFlags.toolMode),
+            };
+            writeToClient(JSON.stringify(outMsg));
+            maybeFinishOnStdinEnd();
+          });
+        return;
+      }
+
+      if (req?.restoreFocus) {
+        restoreForegroundAndHealTraySync(req.prevFg || 0, {
+          restoreCursor: Boolean(req.restoreCursor),
+          prevCursorX: req.prevCursorX ?? 0,
+          prevCursorY: req.prevCursorY ?? 0,
+        });
+      }
+
+      if (
+        req?.method === "tools/call" &&
+        !req.fullOutput &&
+        !msg.error &&
+        msg.result &&
+        !msg.result.isError &&
+        Array.isArray(msg.result.content) &&
+        !msg.result.content.some((block) => block && block.type === "image")
+      ) {
+        try {
+          const outMsg = maybeSpillToolResult(msg);
+          if (outMsg !== msg) {
+            writeToClient(JSON.stringify(outMsg));
+            maybeFinishOnStdinEnd();
+            return;
+          }
+        } catch (err) {
+          process.stderr.write(`[mcp-spill-proxy] spill failed, forwarding raw: ${err?.message || err}\n`);
+        }
+      }
+    }
+
+    writeToClient(line);
+    maybeFinishOnStdinEnd();
+  }
+
+  function attachChildHandlers(proc, attemptId) {
+    proc.stderr.on("data", (chunk) => {
+      process.stderr.write(chunk);
+    });
+
+    proc.stdin.on("error", (err) => {
+      if (err?.code !== "EPIPE") {
+        process.stderr.write(`[mcp-spill-proxy] child stdin error: ${err?.message || err}\n`);
+      }
+    });
+
+    createLineBufferReader(proc.stdout, (line) => handleChildStdoutLine(proc, attemptId, line));
+
+    proc.on("error", (err) => {
+      if (attemptId !== childAttemptId) return;
+      rejectPendingForProc(proc, `Child spawn failed: ${err?.message || err}`);
+      if (childProc === proc) childProc = null;
+      childReadyPromise = null;
+      if (!modeFlags.lazyChild) {
+        childState = STATE_CLOSED;
+        process.stderr.write(`[mcp-spill-proxy] spawn failed (${binPath}): ${err?.message || err}\n`);
+        process.exit(1);
+        return;
+      }
+      childState = shuttingDown ? STATE_CLOSED : STATE_STOPPED;
+      process.stderr.write(`[mcp-spill-proxy] lazy child spawn failed (${binPath}): ${err?.message || err}\n`);
+      maybeFinishOnStdinEnd();
+    });
+
+    proc.on("close", (code, signal) => {
+      if (attemptId !== childAttemptId) return;
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      rejectPendingForProc(proc, `Child exited with code=${code} signal=${signal}`);
+      if (childProc === proc) childProc = null;
+      childReadyPromise = null;
+      const exitCode = signal && code === null ? 0 : (code ?? 0);
+
+      if (!modeFlags.lazyChild || shuttingDown || childState === STATE_STOPPING || stdinEnded) {
+        childState = STATE_CLOSED;
+        const closeHub = (bridgeHub
+          ? Promise.resolve(bridgeHub.close?.())
+          : bridgeHubPromise.then((h) => h?.close?.())
+        ).catch(() => {});
+        closeHub.finally(() => {
+          try {
+            process.stdin.destroy();
+          } catch {}
+          if (process.stdout.destroyed || !process.stdout.writable) {
+            process.exit(exitCode);
+            return;
+          }
+          process.stdout.end(() => {
+            process.exit(exitCode);
+          });
+        });
+        return;
+      }
+
+      childState = STATE_STOPPED;
+    });
+  }
+
+  function ensureChildReady() {
+    if (shuttingDown || childState === STATE_STOPPING || childState === STATE_CLOSED) {
+      return Promise.reject(new Error("Proxy is shutting down"));
+    }
+    if (childState === STATE_READY && childProc && childProc.exitCode === null) {
+      return Promise.resolve(childProc);
+    }
+    if (childState === STATE_STARTING && childReadyPromise) {
+      return childReadyPromise;
+    }
+
+    const attemptId = ++childAttemptId;
+    childState = STATE_STARTING;
+
+    if (!modeFlags.lazyChild && eagerBootPending) {
+      eagerBootPending = false;
+      const spawned = spawn(binPath, spawnArgs, {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      childProc = spawned;
+      attachChildHandlers(spawned, attemptId);
+      childState = STATE_READY;
+      childReadyPromise = Promise.resolve(spawned);
+      return childReadyPromise;
+    }
+
+    const readyPromise = (async () => {
+      let spawned = null;
+      try {
+        spawned = spawn(binPath, spawnArgs, {
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+        });
+        if (shuttingDown || attemptId !== childAttemptId || childState !== STATE_STARTING) {
+          try { spawned.kill(); } catch {}
+          throw new Error("Child spawn aborted");
+        }
+        childProc = spawned;
+        attachChildHandlers(spawned, attemptId);
+
+        const initParams = clientInitParams || {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "cua-fast-win11-proxy", version: PROXY_VERSION },
+        };
+        await sendInternalRpcTo(spawned, "initialize", initParams, 15000);
+        if (shuttingDown || attemptId !== childAttemptId || childState !== STATE_STARTING || spawned.exitCode !== null) {
+          throw new Error("Child initialization aborted");
+        }
+        if (!writeLineTo(spawned, JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }))) {
+          throw new Error("Child closed stdin before initialized notification");
+        }
+
+        const listResult = await sendInternalRpcTo(spawned, "tools/list", {}, 15000).catch(() => null);
+        if (spawned.exitCode !== null || spawned.stdin?.destroyed || !spawned.stdin?.writable) {
+          throw new Error("Child became unavailable during tools/list");
+        }
+        if (Array.isArray(listResult?.tools)) {
+          for (const tool of listResult.tools) {
+            if (tool && typeof tool.name === "string") {
+              toolSchemaMeta.set(tool.name, {
+                hasFullOutput: Boolean(tool.inputSchema?.properties?.full_output),
+                additionalProperties: tool.inputSchema?.additionalProperties,
+              });
+            }
+          }
+        }
+        if (shuttingDown || attemptId !== childAttemptId || childState !== STATE_STARTING || spawned.exitCode !== null) {
+          throw new Error("Child became unavailable during handshake");
+        }
+        childState = STATE_READY;
+        queueMicrotask(() => maybeFinishOnStdinEnd());
+        return spawned;
+      } catch (err) {
+        if (spawned && spawned.exitCode === null) {
+          try { spawned.kill(); } catch {}
+        }
+        if (attemptId === childAttemptId) {
+          if (childProc === spawned) childProc = null;
+          childReadyPromise = null;
+          if (childState === STATE_STARTING) {
+            childState = shuttingDown ? STATE_CLOSED : STATE_STOPPED;
+          }
+        }
+        queueMicrotask(() => maybeFinishOnStdinEnd());
+        throw err;
+      }
+    })();
+
+    childReadyPromise = readyPromise;
+    return readyPromise;
+  }
+
+  function flushAndExit(exitCode) {
+    if (process.stdout.destroyed || !process.stdout.writable) {
+      process.exit(exitCode);
+      return;
+    }
+    process.stdout.end(() => {
+      process.exit(exitCode);
+    });
+  }
+
+  function shutdown(fallbackExitCode = 0) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const proc = childProc;
+    childAttemptId += 1;
+    childReadyPromise = null;
+    childState = proc ? STATE_STOPPING : STATE_CLOSED;
+    rejectPendingForProc(null, "Proxy shutting down");
+    const rawCloseHub = (bridgeHub
+      ? Promise.resolve(bridgeHub.close?.())
+      : bridgeHubPromise.then((h) => h?.close?.())
+    ).catch(() => {});
+    const closeHubPromise = Promise.race([
+      rawCloseHub,
+      new Promise((resolve) => {
+        const t = setTimeout(resolve, 800);
+        t.unref?.();
+      }),
+    ]);
+    if (!proc) {
+      closeHubPromise.finally(() => flushAndExit(fallbackExitCode));
+      return;
+    }
+    try {
+      if (!proc.stdin.destroyed) proc.stdin.end();
+    } catch {}
+    if (proc.exitCode === null && proc.signalCode === null) {
+      killTimer = setTimeout(() => {
+        try {
+          proc.kill();
+        } catch {}
+        closeHubPromise.finally(() => flushAndExit(fallbackExitCode));
+      }, 1500);
+      killTimer.unref();
+    } else {
+      closeHubPromise.finally(() => flushAndExit(fallbackExitCode));
+    }
+  }
+
+  function maybeFinishOnStdinEnd() {
+    if (!stdinEnded || shuttingDown) return;
+    if (activeLocalOps > 0 || pendingRequests.size > 0 || internalPending.size > 0) return;
+    if (childState === STATE_STARTING) return;
+
+    const proc = childProc;
+    if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+      shutdown(0);
+      return;
+    }
+    if (!proc.stdin.destroyed) {
+      try {
+        proc.stdin.end();
+      } catch {}
+    }
+    if (!killTimer) {
+      killTimer = setTimeout(() => {
+        try {
+          proc.kill();
+        } catch {}
+        shutdown(0);
+      }, 2000);
+      killTimer.unref();
+    }
+  }
+
+  if (!modeFlags.lazyChild) {
+    void ensureChildReady();
   }
 
 function computePipelineTimeoutMs(steps, explicitTimeoutMs) {
@@ -1087,9 +1647,13 @@ function computePipelineTimeoutMs(steps, explicitTimeoutMs) {
     return explicitTimeoutMs;
   }
   let sum = 5000;
+  let hasUpload = false;
   for (const s of Array.isArray(steps) ? steps : []) {
     if (Number.isInteger(s?.timeoutMs) && s.timeoutMs > 0) {
       sum += s.timeoutMs;
+    } else if (s?.action === "upload_file") {
+      hasUpload = true;
+      sum += 45000;
     } else if (s?.action === "open_url") {
       sum += 8000;
     } else if (s?.action === "wait_text") {
@@ -1100,10 +1664,12 @@ function computePipelineTimeoutMs(steps, explicitTimeoutMs) {
       sum += 1500;
     }
   }
-  return Math.min(90000, Math.max(15000, sum));
+  const maxCap = hasUpload ? 180000 : 90000;
+  return Math.min(maxCap, Math.max(15000, sum));
 }
 
   async function handleRunBrowserPipeline(msg) {
+    const reqRpcMeta = msg.params?._meta;
     const args =
       msg.params?.arguments && typeof msg.params.arguments === "object"
         ? msg.params.arguments
@@ -1127,6 +1693,7 @@ function computePipelineTimeoutMs(steps, explicitTimeoutMs) {
     const allowHrefFallback = args.allowHrefFallback !== false;
 
     const mergedReads = {};
+    let extRes = null;
     let extSteps = [];
     let remainingSteps = args.steps;
     let extHandoff = false;
@@ -1155,65 +1722,100 @@ function computePipelineTimeoutMs(steps, explicitTimeoutMs) {
           return;
         }
       } else {
-        const st = await hub.getStatus();
         const wantedBrowser = typeof args.browser === "string" ? args.browser.trim().toLowerCase() : "";
-        const firstUa = String(st?.extensions?.[0]?.userAgent || "");
         if (wantedBrowser === "edge") preferredApp = "msedge";
         else if (wantedBrowser === "chrome") preferredApp = "chrome";
-        else if (/Edg\//i.test(firstUa)) preferredApp = "msedge";
-        else if (/Chrome\//i.test(firstUa)) preferredApp = "chrome";
 
-        if ((st?.connectedExtensions || 0) > 0 || mode === "extension") {
-          const extRes = await hub.execPipeline({
-            steps: args.steps,
-            browser: wantedBrowser || undefined,
-            tabId: args.tabId,
-            urlPattern: args.urlPattern,
-            windowTitle: args.windowTitle,
-            activateTab: args.activateTab,
-            timeoutMs: computePipelineTimeoutMs(args.steps, args.timeoutMs),
-          });
-          if (extRes?.reads && typeof extRes.reads === "object") {
-            Object.assign(mergedReads, extRes.reads);
-          }
-          extSteps = Array.isArray(extRes?.steps) ? extRes.steps : [];
+        extRes = await hub.execPipeline({
+          steps: args.steps,
+          browser: wantedBrowser || undefined,
+          tabId: args.tabId,
+          urlPattern: args.urlPattern,
+          windowTitle: args.windowTitle,
+          activateTab: args.activateTab,
+          timeoutMs: computePipelineTimeoutMs(args.steps, args.timeoutMs),
+        });
+        if (!preferredApp) {
+          if (extRes?.browser === "edge") preferredApp = "msedge";
+          else if (extRes?.browser === "chrome") preferredApp = "chrome";
+        }
+        if (extRes?.reads && typeof extRes.reads === "object") {
+          Object.assign(mergedReads, extRes.reads);
+        }
+        extSteps = Array.isArray(extRes?.steps) ? extRes.steps : [];
 
-          if (extRes?.ok) {
-            sendToolResultToClient(
-              msg.id,
-              {
-                ...extRes,
-                ok: true,
-                routeUsed: "extension-background",
-                focusStolen: false,
-                steps: extSteps,
-                reads: mergedReads,
-              },
-              { isError: false, fullOutput },
-            );
-            return;
-          }
+        if (extRes?.ok) {
+          sendToolResultToClient(
+            msg.id,
+            {
+              ...extRes,
+              ok: true,
+              routeUsed: "extension-background",
+              focusStolen: false,
+              steps: extSteps,
+              reads: mergedReads,
+            },
+            { isError: false, fullOutput },
+          );
+          return;
+        }
 
-          if (mode === "extension" || !extRes?.fallbackToUia) {
-            sendToolResultToClient(
-              msg.id,
-              {
-                ...extRes,
-                ok: false,
-                routeUsed: "extension-background",
-                focusStolen: false,
-                steps: extSteps,
-                reads: mergedReads,
-              },
-              { isError: false, fullOutput },
-            );
-            return;
-          }
+        const hasNativeUiaStep = args.steps.some((st) => st?.action === "native_uia");
+        if (
+          mode === "auto" &&
+          extRes?.reason === "file_dialog_requires_uia" &&
+          !hasNativeUiaStep &&
+          args.allowUiaFallback !== true
+        ) {
+          sendToolResultToClient(
+            msg.id,
+            {
+              ...extRes,
+              ok: false,
+              routeUsed: "extension-background",
+              focusStolen: false,
+              fallbackToUia: false,
+              reason: "file_dialog_requires_uia_use_upload_file_step",
+              steps: extSteps,
+              reads: mergedReads,
+            },
+            { isError: false, fullOutput },
+          );
+          return;
+        }
 
-          const completedCount =
-            Number.isInteger(extRes.completedSteps) && extRes.completedSteps >= 0
-              ? extRes.completedSteps
-              : 0;
+        if (mode === "extension" || !extRes?.fallbackToUia) {
+          sendToolResultToClient(
+            msg.id,
+            {
+              ...extRes,
+              ok: false,
+              routeUsed: "extension-background",
+              focusStolen: false,
+              steps: extSteps,
+              reads: mergedReads,
+            },
+            { isError: false, fullOutput },
+          );
+          return;
+        }
+
+        let completedCount =
+          Number.isInteger(extRes.completedSteps) && extRes.completedSteps >= 0
+            ? extRes.completedSteps
+            : 0;
+        if (!extRes?.ok && extRes?.fallbackToUia && args.steps.length > 0) {
+          completedCount = Math.min(completedCount, args.steps.length - 1);
+        }
+        if (
+          extRes?.reason === "no_extension_connected" &&
+          extSteps.length === 0 &&
+          completedCount === 0
+        ) {
+          remainingSteps = args.steps;
+          extHandoff = false;
+          extMeta = {};
+        } else {
           remainingSteps = args.steps.slice(completedCount);
           extHandoff = completedCount > 0 || extSteps.length > 0;
           extMeta = {
@@ -1228,8 +1830,9 @@ function computePipelineTimeoutMs(steps, explicitTimeoutMs) {
       sendToolResultToClient(
         msg.id,
         {
-          ok: true,
-          routeUsed: extHandoff ? "hybrid-extension-then-uia" : "extension-background",
+          ...(extRes && typeof extRes === "object" ? extRes : {}),
+          ok: Boolean(extRes?.ok),
+          routeUsed: "extension-background",
           focusStolen: false,
           steps: extSteps,
           reads: mergedReads,
@@ -1240,14 +1843,16 @@ function computePipelineTimeoutMs(steps, explicitTimeoutMs) {
       return;
     }
 
-    // Engine B: Win11 UIA Fallback / Direct UIA Mode with guaranteed tray heal + focus restore
-    const prevFg = restoreFocus ? probeDesktopStateSync().foregroundHwnd : 0;
+    // Engine B: Win11 UIA Fallback / Direct UIA Mode with guaranteed tray heal + focus & cursor restore
+    let prevSnap = null;
+    let prevFg = 0;
+    let uiaExecuted = false;
     let finalPayload;
     try {
       let pid = Number.isInteger(args.pid) && args.pid > 0 ? args.pid : 0;
       let wid = Number.isInteger(args.window_id) && args.window_id > 0 ? args.window_id : 0;
       if (!pid || !wid) {
-        const listRes = await callChildTool("list_windows", { on_screen_only: false });
+        const listRes = await callChildTool("list_windows", { on_screen_only: false }, CHILD_RPC_TIMEOUT_MS, reqRpcMeta);
         const windows = extractWindowsList(listRes);
         const chosen = pickBrowserWindow(windows, {
           pid,
@@ -1266,7 +1871,7 @@ function computePipelineTimeoutMs(steps, explicitTimeoutMs) {
                 : "uia-foreground",
             steps: extSteps,
             reads: mergedReads,
-            focusRestoredTo: restoreFocus ? prevFg || null : null,
+            focusRestoredTo: null,
             ...extMeta,
           };
         } else {
@@ -1276,18 +1881,36 @@ function computePipelineTimeoutMs(steps, explicitTimeoutMs) {
       }
 
       if (!finalPayload) {
-        const script = `${FAST_EXT_PRELUDE}\nreturn await fastExt.runPipeline(${pid}, ${wid}, ${JSON.stringify(remainingSteps)}, { backgroundFirst: ${bgFirst}, allowHrefFallback: ${allowHrefFallback} });`;
-        let uiaRaw = await callChildTool("run_script", { script });
+        prevSnap = restoreFocus ? probeDesktopStateSync() : null;
+        prevFg = prevSnap ? prevSnap.foregroundHwnd : 0;
+        uiaExecuted = true;
+        const buildUiaScript = (stepsSlice) =>
+          `${FAST_EXT_PRELUDE}\nreturn await fastExt.runPipeline(${pid}, ${wid}, ${JSON.stringify(stepsSlice)}, { backgroundFirst: ${bgFirst}, allowHrefFallback: ${allowHrefFallback} });`;
+        let uiaRaw = await callChildTool("run_script", { script: buildUiaScript(remainingSteps) }, CHILD_RPC_TIMEOUT_MS, reqRpcMeta);
         let uiaRes = parseRunScriptResult(uiaRaw);
-        if (uiaRes?.reason === "chromium_occluded_no_dom") {
-          unoccludeHwndSync(wid);
-          uiaRaw = await callChildTool("run_script", { script });
-          uiaRes = parseRunScriptResult(uiaRaw);
-        }
+        const priorUiaSteps = Array.isArray(uiaRes?.steps) ? uiaRes.steps : [];
+        const isForegroundLocked =
+          !uiaRes?.ok &&
+          /foreground_unavailable/i.test(
+            `${String(uiaRes?.reason || "")} ${String(uiaRes?.error?.message || uiaRes?.error || "")}`,
+          );
+        let uiaSteps = priorUiaSteps;
         if (uiaRes?.reads && typeof uiaRes.reads === "object") {
           Object.assign(mergedReads, uiaRes.reads);
         }
-        const uiaSteps = Array.isArray(uiaRes?.steps) ? uiaRes.steps : [];
+        if (uiaRes?.reason === "chromium_occluded_no_dom" || isForegroundLocked) {
+          const retrySteps = remainingSteps.slice(priorUiaSteps.length);
+          if (retrySteps.length > 0) {
+            unoccludeHwndSync(wid);
+            uiaRaw = await callChildTool("run_script", { script: buildUiaScript(retrySteps) }, CHILD_RPC_TIMEOUT_MS, reqRpcMeta);
+            uiaRes = parseRunScriptResult(uiaRaw);
+            if (uiaRes?.reads && typeof uiaRes.reads === "object") {
+              Object.assign(mergedReads, uiaRes.reads);
+            }
+            const retryUiaSteps = Array.isArray(uiaRes?.steps) ? uiaRes.steps : [];
+            uiaSteps = [...priorUiaSteps, ...retryUiaSteps];
+          }
+        }
         const routeUsed = extHandoff
           ? "hybrid-extension-then-uia"
           : bgFirst
@@ -1305,48 +1928,23 @@ function computePipelineTimeoutMs(steps, explicitTimeoutMs) {
         };
       }
     } finally {
-      restoreForegroundAndHealTraySync(restoreFocus ? prevFg : 0);
+      if (uiaExecuted) {
+        restoreForegroundAndHealTraySync(restoreFocus ? prevFg : 0, {
+          restoreCursor: Boolean(restoreFocus && prevSnap?.hasCursor),
+          prevCursorX: prevSnap?.cursorX ?? 0,
+          prevCursorY: prevSnap?.cursorY ?? 0,
+        });
+      }
     }
 
     sendToolResultToClient(msg.id, finalPayload, { isError: false, fullOutput });
   }
-
-  child.stderr.on("data", (chunk) => {
-    process.stderr.write(chunk);
-  });
-
-  child.stdin.on("error", (err) => {
-    if (err?.code !== "EPIPE") {
-      process.stderr.write(`[mcp-spill-proxy] child stdin error: ${err?.message || err}\n`);
-    }
-  });
 
   process.stdout.on("error", (err) => {
     if (err?.code === "EPIPE") {
       shutdown(0);
     }
   });
-
-  function shutdown(fallbackExitCode = 0) {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    rejectAllInternal("Proxy shutting down");
-    if (bridgeHub) {
-      Promise.resolve(bridgeHub.close?.()).catch(() => {});
-    }
-    try {
-      if (!child.stdin.destroyed) child.stdin.end();
-    } catch {}
-    if (child.exitCode === null && child.signalCode === null) {
-      killTimer = setTimeout(() => {
-        try {
-          child.kill();
-        } catch {}
-        process.exit(fallbackExitCode);
-      }, 1500);
-      killTimer.unref();
-    }
-  }
 
   createLineBufferReader(
     process.stdin,
@@ -1355,28 +1953,117 @@ function computePipelineTimeoutMs(steps, explicitTimeoutMs) {
       try {
         msg = JSON.parse(line);
       } catch {
-        writeToChild(line);
+        if (childProc && childState === STATE_READY) writeLineTo(childProc, line);
         return;
       }
 
-      if (msg && typeof msg === "object" && typeof msg.method === "string" && msg.id !== undefined && msg.id !== null) {
-        const key = makeMsgKey(msg.id);
-        const toolName = msg.params?.name;
-        const fullOutput = Boolean(msg.params?.arguments?.full_output);
+      if (!msg || typeof msg !== "object" || typeof msg.method !== "string") {
+        if (childProc && childState === STATE_READY) writeLineTo(childProc, line);
+        return;
+      }
 
-        if (msg.method === "tools/call" && toolName === "run_browser_pipeline") {
-          handleRunBrowserPipeline(msg).catch((err) => {
+      const hasId = msg.id !== undefined && msg.id !== null;
+      if (!hasId) {
+        if (modeFlags.lazyChild) {
+          if (msg.method === "notifications/initialized") return;
+          if (childProc && childState === STATE_READY) writeLineTo(childProc, line);
+          return;
+        }
+        if (childProc) writeLineTo(childProc, line);
+        return;
+      }
+
+      let payloadLine = line;
+      if (msg.method === "initialize") {
+        const negotiatedProto = negotiateMcpProtocolVersion(msg.params?.protocolVersion);
+        clientInitParams = { ...(msg.params || {}), protocolVersion: negotiatedProto };
+        if (modeFlags.lazyChild) {
+          sendRpcResult(msg.id, {
+            protocolVersion: negotiatedProto,
+            capabilities: { tools: { listChanged: false } },
+            serverInfo: { name: "cua-fast-win11", version: PROXY_VERSION },
+            instructions:
+              "Windows 11 zero-focus browser automation via run_browser_pipeline (MV3 bridge :17321 + lazy Win11 UIA fallback).",
+          });
+          return;
+        }
+        payloadLine = JSON.stringify({
+          ...msg,
+          params: clientInitParams,
+        });
+      }
+
+      if (modeFlags.lazyChild) {
+        if (msg.method === "ping") {
+          sendRpcResult(msg.id, {});
+          return;
+        }
+        if (msg.method === "resources/list") {
+          sendRpcResult(msg.id, { resources: [] });
+          return;
+        }
+        if (msg.method === "prompts/list") {
+          sendRpcResult(msg.id, { prompts: [] });
+          return;
+        }
+        if (msg.method === "tools/list" && modeFlags.toolMode !== "full") {
+          activeLocalOps += 1;
+          bridgeHubPromise
+            .catch(() => null)
+            .finally(() => {
+              sendRpcResult(msg.id, transformToolsListResult({ tools: [] }, modeFlags.toolMode));
+              activeLocalOps -= 1;
+              maybeFinishOnStdinEnd();
+            });
+          return;
+        }
+      }
+
+      const key = makeMsgKey(msg.id);
+      const toolName = msg.params?.name;
+      const fullOutput = Boolean(msg.params?.arguments?.full_output);
+
+      if (msg.method === "tools/call" && toolName === "run_browser_pipeline") {
+        activeLocalOps += 1;
+        handleRunBrowserPipeline(msg)
+          .catch((err) => {
             sendToolResultToClient(
               msg.id,
               { ok: false, reason: "proxy_pipeline_error", error: String(err?.message || err) },
               { isError: true, fullOutput },
             );
+          })
+          .finally(() => {
+            activeLocalOps -= 1;
+            maybeFinishOnStdinEnd();
           });
-          return;
+        return;
+      }
+
+      if (msg.method === "tools/call" && modeFlags.toolMode === "browser-only") {
+        sendRpcError(msg.id, -32601, `Tool '${String(toolName || "")}' is disabled in --browser-only mode`);
+        maybeFinishOnStdinEnd();
+        return;
+      }
+
+      const reqMeta = {
+        msgId: msg.id,
+        proc: null,
+        method: msg.method,
+        name: toolName,
+        fullOutput,
+        restoreFocus: false,
+        prevFg: 0,
+        restoreCursor: false,
+        prevCursorX: 0,
+        prevCursorY: 0,
+      };
+
+      function prepareChildDispatch(proc) {
+        if (shuttingDown || !proc || proc.exitCode !== null || proc.signalCode !== null) {
+          return null;
         }
-
-        const reqMeta = { method: msg.method, name: toolName, fullOutput, restoreFocus: false, prevFg: 0 };
-
+        let outLine = payloadLine;
         if (msg.method === "tools/call" && msg.params?.arguments && typeof msg.params.arguments === "object") {
           let nextArgs = msg.params.arguments;
           let modified = false;
@@ -1390,13 +2077,17 @@ function computePipelineTimeoutMs(steps, explicitTimeoutMs) {
             }
           }
 
+          if (shouldAutoRestoreFocus(toolName, nextArgs)) {
+            const snap = probeDesktopStateSync();
+            reqMeta.restoreFocus = true;
+            reqMeta.prevFg = snap.foregroundHwnd;
+            reqMeta.restoreCursor = Boolean(snap.hasCursor);
+            reqMeta.prevCursorX = snap.cursorX;
+            reqMeta.prevCursorY = snap.cursorY;
+          }
+
           if (toolName === "run_script" && typeof nextArgs.script === "string") {
-            const hasUnocclude = UNOCCLUDE_DIRECTIVE_RE.test(nextArgs.script);
             const usesFastExt = FAST_EXT_USED_RE.test(nextArgs.script);
-            if ((hasUnocclude || usesFastExt) && !nextArgs.script.includes("@no-restore-focus")) {
-              reqMeta.restoreFocus = true;
-              reqMeta.prevFg = probeDesktopStateSync().foregroundHwnd;
-            }
             const unoccludeMatch = UNOCCLUDE_DIRECTIVE_RE.exec(nextArgs.script);
             if (unoccludeMatch) {
               unoccludeHwndSync(Number(unoccludeMatch[1]));
@@ -1407,140 +2098,54 @@ function computePipelineTimeoutMs(steps, explicitTimeoutMs) {
             }
           }
 
-          pendingRequests.set(key, reqMeta);
-
           if (modified) {
-            const forwarded = {
+            outLine = JSON.stringify({
               ...msg,
               params: { ...msg.params, arguments: nextArgs },
-            };
-            writeToChild(JSON.stringify(forwarded));
-            return;
-          }
-        } else {
-          pendingRequests.set(key, reqMeta);
-        }
-      }
-
-      writeToChild(line);
-    },
-    () => {
-      if (!child.stdin.destroyed) {
-        try {
-          child.stdin.end();
-        } catch {}
-      }
-      if (child.exitCode === null && child.signalCode === null) {
-        killTimer = setTimeout(() => {
-          try {
-            child.kill();
-          } catch {}
-        }, 2000);
-        killTimer.unref();
-      }
-    },
-  );
-
-  createLineBufferReader(child.stdout, (line) => {
-    let msg;
-    try {
-      msg = JSON.parse(line);
-    } catch {
-      writeToClient(line);
-      return;
-    }
-
-    if (msg && typeof msg === "object" && !msg.method && msg.id !== undefined && msg.id !== null) {
-      const key = makeMsgKey(msg.id);
-
-      const intReq = internalPending.get(key);
-      if (intReq) {
-        internalPending.delete(key);
-        clearTimeout(intReq.timer);
-        if (msg.error) {
-          intReq.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
-        } else {
-          intReq.resolve(msg.result);
-        }
-        return;
-      }
-
-      const req = pendingRequests.get(key);
-      if (req) pendingRequests.delete(key);
-
-      if (req?.method === "tools/list" && !msg.error && Array.isArray(msg.result?.tools)) {
-        for (const tool of msg.result.tools) {
-          if (tool && typeof tool.name === "string") {
-            toolSchemaMeta.set(tool.name, {
-              hasFullOutput: Boolean(tool.inputSchema?.properties?.full_output),
-              additionalProperties: tool.inputSchema?.additionalProperties,
             });
           }
         }
-        bridgeHubPromise
-          .catch(() => null)
-          .finally(() => {
-            const outMsg = {
-              ...msg,
-              result: transformToolsListResult(msg.result),
-            };
-            writeToClient(JSON.stringify(outMsg));
-          });
-        return;
+        return outLine;
       }
 
-      if (req?.restoreFocus) {
-        restoreForegroundAndHealTraySync(req.prevFg || 0);
-      }
-
-      if (
-        req?.method === "tools/call" &&
-        !req.fullOutput &&
-        !msg.error &&
-        msg.result &&
-        !msg.result.isError &&
-        Array.isArray(msg.result.content) &&
-        !msg.result.content.some((block) => block && block.type === "image")
-      ) {
-        try {
-          const outMsg = maybeSpillToolResult(msg);
-          if (outMsg !== msg) {
-            writeToClient(JSON.stringify(outMsg));
-            return;
+      if (!modeFlags.lazyChild && childProc && childState === STATE_READY && childProc.exitCode === null) {
+        const outLine = prepareChildDispatch(childProc);
+        if (outLine) {
+          reqMeta.proc = childProc;
+          pendingRequests.set(key, reqMeta);
+          if (!writeLineTo(childProc, outLine)) {
+            pendingRequests.delete(key);
+            sendRpcError(msg.id, -32603, "Child stdin unavailable");
+            maybeFinishOnStdinEnd();
           }
-        } catch (err) {
-          process.stderr.write(`[mcp-spill-proxy] spill failed, forwarding raw: ${err?.message || err}\n`);
+          return;
         }
       }
-    }
 
-    writeToClient(line);
-  });
-
-  child.on("error", (err) => {
-    rejectAllInternal(`Child spawn failed: ${err?.message || err}`);
-    process.stderr.write(`[mcp-spill-proxy] spawn failed (${binPath}): ${err?.message || err}\n`);
-    process.exit(1);
-  });
-
-  child.on("close", (code, signal) => {
-    if (killTimer) clearTimeout(killTimer);
-    rejectAllInternal(`Child exited with code=${code} signal=${signal}`);
-    if (bridgeHub) {
-      Promise.resolve(bridgeHub.close?.()).catch(() => {});
-    }
-    const exitCode = signal && code === null ? 0 : (code ?? 0);
-    try {
-      process.stdin.destroy();
-    } catch {}
-    if (process.stdout.destroyed || !process.stdout.writable) {
-      process.exit(exitCode);
-      return;
-    }
-    process.stdout.end(() => {
-      process.exit(exitCode);
-    });
-  });
+      activeLocalOps += 1;
+      ensureChildReady()
+        .then((proc) => {
+          const outLine = prepareChildDispatch(proc);
+          reqMeta.proc = proc;
+          pendingRequests.set(key, reqMeta);
+          if (!outLine || !writeLineTo(proc, outLine)) {
+            pendingRequests.delete(key);
+            sendRpcError(msg.id, -32603, "Child stdin unavailable");
+          }
+        })
+        .catch((err) => {
+          sendRpcError(msg.id, -32603, err?.message || "Child unavailable");
+        })
+        .finally(() => {
+          activeLocalOps -= 1;
+          maybeFinishOnStdinEnd();
+        });
+    },
+    () => {
+      stdinEnded = true;
+      maybeFinishOnStdinEnd();
+    },
+  );
 
   for (const sig of ["SIGINT", "SIGTERM", "SIGBREAK"]) {
     process.on(sig, () => {

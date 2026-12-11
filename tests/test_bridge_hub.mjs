@@ -411,17 +411,22 @@ async function runTests() {
         }),
       );
 
+      let mockExtListTabsCount = 0;
       mockExt.onFrame(({ opcode, payload }) => {
         if (opcode !== 0x1) return;
         const msg = JSON.parse(payload.toString("utf8"));
         if (msg.type === "list_tabs") {
+          mockExtListTabsCount += 1;
           mockExt.sendText(
             JSON.stringify({
               id: msg.id,
               type: "result",
               payload: {
                 ok: true,
-                tabs: [{ id: 101, title: "Workspace Portal", url: "https://example.local/app" }],
+                tabs: [
+                  { id: 101, title: "Workspace Portal", url: "https://example.local/app" },
+                  { id: 202, title: "X Tutorial", url: "https://x.com/ox_tobiiii/status/2130503429357486288" },
+                ],
               },
             }),
           );
@@ -513,7 +518,84 @@ async function runTests() {
       assert.equal(reloadHttp.json.ok, true);
       assert.equal(reloadHttp.json.reloading, true);
 
-      // 7. Peer mode (EADDRINUSE) & auto-promotion after leader closes
+      // 6b. BUG-22 multi-Chrome-profile urlPattern pre-routing across concurrent profiles
+      const mockExtZoom = await connectRawWs({
+        port: hub.port,
+        pathWithQuery: `/ws?token=${hub.secret}`,
+        headers: { Origin: "chrome-extension://mockextzoom00000000000000000002" },
+      });
+      assert.equal(mockExtZoom.upgraded, true);
+      mockExtZoom.sendText(
+        JSON.stringify({
+          type: "hello",
+          extensionId: "mockextzoom00000000000000000002",
+          userAgent: "Mozilla/5.0 Chrome/136.0",
+          version: "1.0.0",
+        }),
+      );
+      let mockExtZoomExecCount = 0;
+      let mockExtZoomListTabsCount = 0;
+      mockExtZoom.onFrame(({ opcode, payload }) => {
+        if (opcode !== 0x1) return;
+        const msg = JSON.parse(payload.toString("utf8"));
+        if (msg.type === "list_tabs") {
+          mockExtZoomListTabsCount += 1;
+          mockExtZoom.sendText(
+            JSON.stringify({
+              id: msg.id,
+              type: "result",
+              payload: {
+                ok: true,
+                tabs: [{ id: 303, title: "Zoom", url: "https://app.zoom.us/wc/123", active: true }],
+              },
+            }),
+          );
+        } else if (msg.type === "exec_pipeline") {
+          mockExtZoomExecCount += 1;
+          mockExtZoom.sendText(
+            JSON.stringify({
+              id: msg.id,
+              type: "result",
+              payload: { ok: false, fallbackToUia: true, reason: "no_ready_web_tab", completedSteps: 0, steps: [], reads: {} },
+            }),
+          );
+        }
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const multiProfileRes = await hub.execPipeline({
+        urlPattern: "2130503429357486288",
+        steps: [{ action: "read_text", key: "xRead" }],
+      });
+      assert.equal(multiProfileRes.ok, true, `BUG-22 multi-profile routing failed: ${JSON.stringify(multiProfileRes)}`);
+      assert.equal(multiProfileRes.tabId, 101);
+      assert.equal(mockExtZoomExecCount, 0, "Zero-match Zoom profile must be skipped by pre-routing");
+
+      const listTabsBeforeWarm = mockExtListTabsCount + mockExtZoomListTabsCount;
+      const warmAffinityRes = await hub.execPipeline({
+        tabId: 101,
+        steps: [{ action: "read_text", key: "warmRead" }],
+      });
+      assert.equal(warmAffinityRes.ok, true);
+      assert.equal(mockExtZoomExecCount, 0);
+      assert.equal(
+        mockExtListTabsCount + mockExtZoomListTabsCount,
+        listTabsBeforeWarm,
+        "Warm tabAffinity / tabsCache hit must make 0 extra list_tabs WS RPCs",
+      );
+
+      mockExtZoom.close();
+      await new Promise((r) => setTimeout(r, 40));
+
+      // 7. Peer mode (EADDRINUSE), peerAgent re-creation across peerHandles=0, & auto-promotion
+      const prePeer = await ensureBridgeHub({
+        port: hub.port,
+        stateDir: tmpStateDir,
+        extensionDir: tmpExtDir,
+      });
+      assert.equal(prePeer.mode, "peer");
+      assert.equal((await prePeer.getStatus()).ok, true);
+      await prePeer.close();
+
       const peer = await ensureBridgeHub({
         port: hub.port,
         stateDir: tmpStateDir,
@@ -522,67 +604,140 @@ async function runTests() {
       assert.equal(peer.mode, "peer");
       assert.equal(peer.port, hub.port);
 
-      const peerStatus = await peer.getStatus();
-      assert.equal(peerStatus.ok, true);
-      assert.equal(peerStatus.mode, "leader");
-      assert.equal(peerStatus.connectedExtensions, 1);
+      let reconnectedExt = null;
+      try {
+        const peerStatus = await peer.getStatus();
+        assert.equal(peerStatus.ok, true);
+        assert.equal(peerStatus.mode, "leader");
+        assert.equal(peerStatus.connectedExtensions, 1);
 
-      const peerTabs = await peer.listTabs();
-      assert.equal(peerTabs.ok, true);
-      assert.equal(peerTabs.tabs[0].id, 101);
+        const peerTabs = await peer.listTabs();
+        assert.equal(peerTabs.ok, true);
+        assert.equal(peerTabs.tabs[0].id, 101);
 
-      const peerExec = await peer.execPipeline({
-        steps: [
-          { action: "open_url", url: "https://example.local/app" },
-          { action: "click", query: "New Item" },
-          { action: "type", query: "Title", text: "Peer Exec" },
-          { action: "wait_text", pattern: "Saved" },
-          { action: "read_text", key: "resultBox" },
-        ],
-      });
-      assert.equal(peerExec.ok, true);
-      assert.equal(peerExec.reads.resultBox, "5-step-pipeline-complete");
+        const peerExec = await peer.execPipeline({
+          steps: [
+            { action: "open_url", url: "https://example.local/app" },
+            { action: "click", query: "New Item" },
+            { action: "type", query: "Title", text: "Peer Exec" },
+            { action: "wait_text", pattern: "Saved" },
+            { action: "read_text", key: "resultBox" },
+          ],
+        });
+        assert.equal(peerExec.ok, true);
+        assert.equal(peerExec.reads.resultBox, "5-step-pipeline-complete");
 
-      // Close leader -> peer must auto-promote to leader seamlessly on next call
-      mockExt.close();
-      await hub.close();
+        // Close leader -> peer must auto-promote to leader seamlessly on next call
+        mockExt.close();
+        await hub.close();
 
-      const promotedStatus = await peer.getStatus();
-      assert.equal(peer.mode, "leader");
-      assert.equal(promotedStatus.ok, true);
-      assert.equal(promotedStatus.mode, "leader");
-      assert.equal(promotedStatus.port, peer.port);
-      assert.equal(promotedStatus.connectedExtensions, 0);
+        const promotedStatus = await peer.getStatus();
+        assert.equal(peer.mode, "leader");
+        assert.equal(promotedStatus.ok, true);
+        assert.equal(promotedStatus.mode, "leader");
+        assert.equal(promotedStatus.port, peer.port);
+        assert.equal(promotedStatus.connectedExtensions, 0);
 
-      // Reconnect mock extension to newly promoted leader
-      const reconnectedExt = await connectRawWs({
-        port: peer.port,
-        pathWithQuery: `/ws?token=${peer.secret}`,
-        headers: { Origin: "chrome-extension://mockext000000000000000000000001" },
-      });
-      assert.equal(reconnectedExt.upgraded, true);
-      reconnectedExt.onFrame(({ opcode, payload }) => {
-        if (opcode !== 0x1) return;
-        const msg = JSON.parse(payload.toString("utf8"));
-        if (msg.type === "exec_pipeline") {
-          reconnectedExt.sendText(
-            JSON.stringify({
-              id: msg.id,
-              type: "result",
-              payload: { ok: true, completedSteps: 1, steps: [], reads: { promoted: "yes" } },
-            }),
-          );
-        }
-      });
+        // Reconnect mock extension to newly promoted leader
+        reconnectedExt = await connectRawWs({
+          port: peer.port,
+          pathWithQuery: `/ws?token=${peer.secret}`,
+          headers: { Origin: "chrome-extension://mockext000000000000000000000001" },
+        });
+        assert.equal(reconnectedExt.upgraded, true);
+        reconnectedExt.onFrame(({ opcode, payload }) => {
+          if (opcode !== 0x1) return;
+          const msg = JSON.parse(payload.toString("utf8"));
+          if (msg.type === "exec_pipeline") {
+            const uploadStep = (msg.payload?.steps || []).find((s) => s.action === "upload_file");
+            if (uploadStep) {
+              const sf = uploadStep.stagedFiles?.[0];
+              (async () => {
+                const evilRes = await httpProbe({
+                  port: peer.port,
+                  apiPath: `/api/staged-file?ticket=${encodeURIComponent(sf.ticket)}&offset=0&length=16`,
+                  headers: {
+                    Authorization: `Bearer ${peer.secret}`,
+                    Origin: "https://evil.example",
+                  },
+                });
+                const c1 = await fetch(
+                  `http://127.0.0.1:${peer.port}/api/staged-file?ticket=${encodeURIComponent(sf.ticket)}&offset=0&length=4194304`,
+                  {
+                    headers: {
+                      Authorization: `Bearer ${peer.secret}`,
+                      Origin: "chrome-extension://mockext000000000000000000000001",
+                    },
+                  },
+                );
+                const c2 = await fetch(
+                  `http://127.0.0.1:${peer.port}/api/staged-file?ticket=${encodeURIComponent(sf.ticket)}&offset=4194304&length=4194304`,
+                  { headers: { Authorization: `Bearer ${peer.secret}` } },
+                );
+                const b1 = new Uint8Array(await c1.arrayBuffer());
+                const b2 = new Uint8Array(await c2.arrayBuffer());
+                reconnectedExt.sendText(
+                  JSON.stringify({
+                    id: msg.id,
+                    type: "result",
+                    payload: {
+                      ok: true,
+                      completedSteps: 1,
+                      steps: [{ idx: 0, action: "upload_file", ok: true }],
+                      reads: {
+                        evilStatus: evilRes.statusCode,
+                        c1Status: c1.status,
+                        c2Status: c2.status,
+                        totalBytes: b1.length + b2.length,
+                        fileName: sf.fileName,
+                        mimeType: sf.mimeType,
+                        ticket: sf.ticket,
+                      },
+                    },
+                  }),
+                );
+              })();
+              return;
+            }
+            reconnectedExt.sendText(
+              JSON.stringify({
+                id: msg.id,
+                type: "result",
+                payload: { ok: true, completedSteps: 1, steps: [], reads: { promoted: "yes" } },
+              }),
+            );
+          }
+        });
 
-      const postPromoteExec = await peer.execPipeline({
-        steps: [{ action: "read_text", key: "promoted" }],
-      });
-      assert.equal(postPromoteExec.ok, true);
-      assert.equal(postPromoteExec.reads.promoted, "yes");
+        const postPromoteExec = await peer.execPipeline({
+          steps: [{ action: "read_text", key: "promoted" }],
+        });
+        assert.equal(postPromoteExec.ok, true);
+        assert.equal(postPromoteExec.reads.promoted, "yes");
 
-      reconnectedExt.close();
-      await peer.close();
+        // Test staged upload_file ticket minting, multi-slice streaming, Origin check & auto-revocation
+        const stagedTmpFile = path.join(tmpRoot, "staged-sample.pdf");
+        fs.writeFileSync(stagedTmpFile, Buffer.alloc(4500000, 0x41));
+        const stagedExec = await peer.execPipeline({
+          steps: [{ action: "upload_file", query: "Attachment", filePath: stagedTmpFile }],
+        });
+        assert.equal(stagedExec.ok, true, `staged upload failed: ${JSON.stringify(stagedExec)}`);
+        assert.equal(stagedExec.reads.evilStatus, 403);
+        assert.equal(stagedExec.reads.c1Status, 200);
+        assert.equal(stagedExec.reads.c2Status, 200);
+        assert.equal(stagedExec.reads.totalBytes, 4500000);
+        assert.equal(stagedExec.reads.fileName, "staged-sample.pdf");
+        assert.equal(stagedExec.reads.mimeType, "application/pdf");
+        const expiredRes = await httpProbe({
+          port: peer.port,
+          apiPath: `/api/staged-file?ticket=${encodeURIComponent(stagedExec.reads.ticket)}&offset=0&length=16`,
+          headers: { Authorization: `Bearer ${peer.secret}` },
+        });
+        assert.equal(expiredRes.statusCode, 404);
+      } finally {
+        reconnectedExt?.close();
+        await peer.close().catch(() => {});
+      }
     } finally {
       await hub.close().catch(() => {});
     }
@@ -667,6 +822,7 @@ async function testBackgroundPipelineDirect() {
       matches(selector) {
         const parts = selector.split(",").map((s) => s.trim());
         return parts.some((p) => {
+          if (p === "*") return true;
           if (p === "a") return this.tagName === "A";
           if (p === "a[href]") return this.tagName === "A" && Boolean(this.attributes.href);
           if (p === "button") return this.tagName === "BUTTON";
@@ -701,6 +857,7 @@ async function testBackgroundPipelineDirect() {
           if (p === "option") return this.tagName === "OPTION";
           if (p === "[onclick]") return Boolean(this.attributes.onclick);
           if (p === "[aria-selected]") return Boolean(this.attributes["aria-selected"]);
+          if (p === '[aria-label*="@"]') return String(this.attributes["aria-label"] || "").includes("@");
           if (p.startsWith(".")) return classes.includes(p.slice(1));
           return false;
         });
@@ -907,7 +1064,18 @@ async function testBackgroundPipelineDirect() {
       },
     },
     scripting: {
-      async executeScript({ func, args = [] }) {
+      async executeScript({ target, func, args = [] }) {
+        if (typeof globalThis.__mockChildFrameRunner === "function") {
+          if (target?.allFrames === true) {
+            return [
+              { frameId: 0, result: func(...args) },
+              globalThis.__mockChildFrameRunner(func, args),
+            ];
+          }
+          if (target?.frameIds?.[0] === 2) {
+            return [globalThis.__mockChildFrameRunner(func, args)];
+          }
+        }
         return [{ result: func(...args) }];
       },
     },
@@ -1083,7 +1251,268 @@ async function testBackgroundPipelineDirect() {
     });
     assert.equal(bug18Res.ok, false);
     assert.equal(bug18Res.reason, "tab_not_found:999999");
+
+    // 12. Regression check for allFrames: true + includeAria: true cross-origin child frame support
+    const mockAcctAria = `Google Account: mock${String.fromCharCode(64)}local.test`;
+    const ariaBtn = makeEl({ tagName: "button", id: "acct-btn", text: "", ariaLabel: mockAcctAria });
+    allElements.push(ariaBtn);
+    let childFrameClicked = false;
+    globalThis.__mockChildFrameRunner = (fn, args = []) => {
+      const src = String(fn);
+      if (src.includes("pageReadTextStep")) {
+        return { frameId: 2, result: "Child Payment Frame $5 verification" };
+      }
+      if (src.includes("pageReadFieldsStep")) {
+        return {
+          frameId: 2,
+          result: [{ role: "input", label: "Card number", value: "", id: "cc-num", name: "cardnumber", disabled: false }],
+        };
+      }
+      if (src.includes("pageClickStep") && args[0]?.query === "Bind Card") {
+        childFrameClicked = true;
+        return { frameId: 2, result: { ok: true, tagName: "BUTTON" } };
+      }
+      if (src.includes("pageClickStep")) {
+        return { frameId: 2, result: { ok: false, reason: "click_target_not_found" } };
+      }
+      return { frameId: 2, result: true };
+    };
+    const allFramesRes = await executePipeline({
+      steps: [
+        { action: "read_text", key: "afText", allFrames: true, includeAria: true, maxChars: 2000 },
+        { action: "read_fields", key: "afFields", allFrames: true },
+        { action: "click", query: "Bind Card", allFrames: true },
+      ],
+    });
+    assert.equal(allFramesRes.ok, true, `allFrames test failed: ${JSON.stringify(allFramesRes)}`);
+    assert.ok(allFramesRes.reads.afText.includes(`[aria: ${mockAcctAria}]`));
+    assert.match(allFramesRes.reads.afText, /---FRAME---/);
+    assert.match(allFramesRes.reads.afText, /Child Payment Frame \$5 verification/);
+    assert.ok(allFramesRes.reads.afFields.some((f) => f.id === "cc-num" && f.frameId === 2));
+    assert.equal(childFrameClicked, true);
+
+    // 13. Regression check for BUG-19: deep (7-level) nested survey wrapper label resolution + file inputs
+    const deepInput = makeEl({ tagName: "input", id: "deep-phone-in", type: "text" });
+    const wrap6 = makeEl({ tagName: "div", children: [deepInput] });
+    const wrap5 = makeEl({ tagName: "div", children: [wrap6] });
+    const wrap4 = makeEl({ tagName: "div", children: [wrap5] });
+    const wrap3 = makeEl({ tagName: "div", children: [wrap4] });
+    const wrap2 = makeEl({ tagName: "div", children: [wrap3] });
+    const wrap1 = makeEl({ tagName: "div", children: [wrap2] });
+    const qHead = makeEl({ tagName: "div", id: "deep-phone-lbl", text: "Team Phone" });
+    const qCard = makeEl({ tagName: "div", id: "deep-phone-card", children: [qHead, wrap1] });
+
+    const deepFileInput = makeEl({ tagName: "input", id: "deep-file-in", type: "file" });
+    deepFileInput.files = [];
+    const fWrap4 = makeEl({ tagName: "div", children: [deepFileInput] });
+    const fWrap3 = makeEl({ tagName: "div", children: [fWrap4] });
+    const fWrap2 = makeEl({ tagName: "div", children: [fWrap3] });
+    const fWrap1 = makeEl({ tagName: "div", children: [fWrap2] });
+    const fHead = makeEl({ tagName: "div", id: "deep-file-lbl", text: "Scheme Report PDF" });
+    const fCard = makeEl({ tagName: "div", id: "deep-file-card", children: [fHead, fWrap1] });
+    allElements.push(
+      qCard,
+      qHead,
+      wrap1,
+      wrap2,
+      wrap3,
+      wrap4,
+      wrap5,
+      wrap6,
+      deepInput,
+      fCard,
+      fHead,
+      fWrap1,
+      fWrap2,
+      fWrap3,
+      fWrap4,
+      deepFileInput,
+    );
+
+    const bug19Res = await executePipeline({
+      steps: [
+        { action: "read_fields", key: "deepFields" },
+        { action: "type", query: "Team Phone", text: "13800138000" },
+      ],
+    });
+    assert.equal(bug19Res.ok, true, `BUG-19 regression failed: ${JSON.stringify(bug19Res)}`);
+    assert.equal(deepInput.value, "13800138000");
+    assert.ok(bug19Res.reads.deepFields.some((f) => f.role === "input" && f.label.includes("Team Phone")));
+    assert.ok(
+      bug19Res.reads.deepFields.some((f) => f.role === "file" && f.label.includes("Scheme Report PDF")),
+    );
+
+    // 14. Regression check for BUG-20: chunked Engine A upload_file over 127.0.0.1 /api/staged-file
+    const totalPayloadBytes = 4500000;
+    const chunkBuf = Buffer.alloc(totalPayloadBytes, 0x5a);
+    const chunkServer = http.createServer((req, res) => {
+      if (req.headers.authorization !== "Bearer tok-chunk") {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      const offset = Number(u.searchParams.get("offset") || "0");
+      const length = Number(u.searchParams.get("length") || "0");
+      const slice = chunkBuf.subarray(offset, offset + length);
+      res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": slice.length });
+      res.end(slice);
+    });
+    await new Promise((resolve) => chunkServer.listen(0, "127.0.0.1", resolve));
+    const chunkPort = chunkServer.address().port;
+    globalThis.__cuaBridgeConfigOverride = { host: "127.0.0.1", port: chunkPort, token: "tok-chunk" };
+    try {
+      deepFileInput.dispatchedEvents.length = 0;
+      const uploadRes = await executePipeline({
+        steps: [
+          {
+            action: "upload_file",
+            query: "Scheme Report PDF",
+            stagedFiles: [
+              {
+                ticket: "tk-chunk-1",
+                fileName: "report-sample.pdf",
+                mimeType: "application/pdf",
+                size: totalPayloadBytes,
+                lastModified: 1700000000000,
+              },
+            ],
+          },
+        ],
+      });
+      assert.equal(uploadRes.ok, true, `BUG-20 upload_file failed: ${JSON.stringify(uploadRes)}`);
+      assert.equal(deepFileInput.files.length, 1);
+      assert.equal(deepFileInput.files[0].name, "report-sample.pdf");
+      assert.equal(deepFileInput.files[0].size, totalPayloadBytes);
+      assert.ok(deepFileInput.dispatchedEvents.includes("input"));
+      assert.ok(deepFileInput.dispatchedEvents.includes("change"));
+      assert.equal(windowUpdateCalls.length, 0, "Zero-Focus rule violated during BUG-20 upload_file");
+    } finally {
+      delete globalThis.__cuaBridgeConfigOverride;
+      chunkServer.closeAllConnections?.();
+      await new Promise((resolve) => chunkServer.close(resolve));
+    }
+
+    // 15. Regression check for BUG-24: in-flight loading OAuth tab must not trigger reload + cross-origin click navigation
+    const origTabsGet = globalThis.chrome.tabs.get;
+    const origTabsReload = globalThis.chrome.tabs.reload;
+    const origExecScript = globalThis.chrome.scripting.executeScript;
+    try {
+      let loadingProbeStep = 0;
+      let reloadCount = 0;
+      let simUrl = "https://signin.example.local/oauth";
+      let simStatus = "loading";
+      globalThis.chrome.tabs.reload = async () => {
+        reloadCount += 1;
+      };
+      globalThis.chrome.tabs.get = async (id) => {
+        loadingProbeStep += 1;
+        if (simStatus === "loading" && loadingProbeStep >= 3) {
+          simStatus = "complete";
+        }
+        return { id, windowId: 1, url: simUrl, title: "OAuth", status: simStatus, discarded: false };
+      };
+      const waitLoadRes = await executePipeline({
+        tabId: 77,
+        steps: [{ action: "read_text", key: "loaded", maxChars: 100 }],
+      });
+      assert.equal(waitLoadRes.ok, true, `BUG-24 loading wait failed: ${JSON.stringify(waitLoadRes)}`);
+      assert.equal(reloadCount, 0, "wakeTabIfNeeded must NOT call tabs.reload on non-discarded loading tab");
+
+      simUrl = "https://example.local/free";
+      simStatus = "complete";
+      globalThis.chrome.tabs.get = async (id) => {
+        if (simStatus === "loading") {
+          simStatus = "complete";
+        }
+        return { id, windowId: 1, url: simUrl, title: "Nav", status: simStatus, discarded: false };
+      };
+      globalThis.chrome.scripting.executeScript = async ({ target, func, args = [] }) => {
+        if (String(func).includes("pageClickStep") || String(func).includes("pageExecBatch")) {
+          simUrl = "https://signin.example.local/oauth";
+          simStatus = "loading";
+          throw new Error("execute_script_timeout");
+        }
+        return await origExecScript({ target, func, args });
+      };
+      const crossNavRes = await executePipeline({
+        tabId: 77,
+        steps: [
+          { action: "click", query: "Start" },
+          { action: "read_text", key: "afterNav", maxChars: 100 },
+        ],
+      });
+      assert.equal(crossNavRes.ok, true, `BUG-24 cross-origin click nav failed: ${JSON.stringify(crossNavRes)}`);
+      assert.equal(crossNavRes.completedSteps, 2);
+      assert.equal(crossNavRes.steps[0].ok, true);
+    } finally {
+      globalThis.chrome.tabs.get = origTabsGet;
+      if (origTabsReload === undefined) delete globalThis.chrome.tabs.reload;
+      else globalThis.chrome.tabs.reload = origTabsReload;
+      globalThis.chrome.scripting.executeScript = origExecScript;
+    }
+
+    // 16. Hardening check (v1.0.7): open Shadow DOM click+read, 0-byte upload_file, & active-tab close_tab
+    const shadowBtn = makeEl({ tagName: "button", id: "shadow-action-btn", text: "Shadow Confirm" });
+    const shadowPanel = makeEl({ tagName: "div", id: "shadow-panel", text: "Shadow Panel Ready" });
+    const shadowHost = makeEl({ tagName: "div", id: "shadow-host", text: "" });
+    const shadowRoot = {
+      host: shadowHost,
+      children: [shadowPanel, shadowBtn],
+      childNodes: [shadowPanel, shadowBtn],
+      querySelectorAll: (sel) => {
+        const parts = sel.split(",").map((s) => s.trim());
+        return shadowRoot.children.filter((el) =>
+          parts.some((p) => {
+            if (p === "*") return true;
+            if (p === "div") return el.tagName === "DIV";
+            return el.matches(p);
+          }),
+        );
+      },
+      getElementById: (id) => shadowRoot.children.find((el) => el.id === id) || null,
+    };
+    shadowBtn.getRootNode = () => shadowRoot;
+    shadowPanel.getRootNode = () => shadowRoot;
+    shadowHost.shadowRoot = shadowRoot;
+    allElements.push(shadowHost);
+
+    globalThis.__cuaBridgeConfigOverride = { host: "127.0.0.1", port: 1, token: "tok-empty" };
+    try {
+      const v107Res = await executePipeline({
+        steps: [
+          { action: "click", query: "Shadow Confirm" },
+          { action: "read_text", key: "shadowRead", maxChars: 400 },
+          {
+            action: "upload_file",
+            query: "Scheme Report PDF",
+            stagedFiles: [
+              {
+                ticket: "tk-empty",
+                fileName: "empty.txt",
+                mimeType: "text/plain",
+                size: 0,
+                lastModified: 1700000000000,
+              },
+            ],
+          },
+          { action: "close_tab" },
+        ],
+      });
+      assert.equal(v107Res.ok, true, `v1.0.7 hardening check failed: ${JSON.stringify(v107Res)}`);
+      assert.ok(clickedTargets.includes("shadow-action-btn"), "Open Shadow DOM button must be clicked");
+      assert.ok(v107Res.reads.shadowRead.includes("Shadow Panel Ready"), "Open Shadow DOM text must be read");
+      assert.equal(deepFileInput.files.length, 1);
+      assert.equal(deepFileInput.files[0].name, "empty.txt");
+      assert.equal(deepFileInput.files[0].size, 0);
+      assert.ok(tabRemoveCalls.includes(77), "Active close_tab must remove target tab");
+      assert.equal(v107Res.url, "", "Closing active target tab must clear finalTab cleanly");
+    } finally {
+      delete globalThis.__cuaBridgeConfigOverride;
+    }
   } finally {
+    delete globalThis.__cuaBridgeConfigOverride;
+    delete globalThis.__mockChildFrameRunner;
     delete globalThis.chrome;
     delete globalThis.document;
     delete globalThis.window;

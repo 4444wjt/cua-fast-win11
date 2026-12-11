@@ -273,7 +273,7 @@ process.stdin.on("data", (chunk) => {
     } else if (msg.method === "tools/call") {
       const name = msg.params?.name;
       const args = msg.params?.arguments || {};
-      fs.appendFileSync(logPath, JSON.stringify({ name, args }) + "\\n", "utf8");
+      fs.appendFileSync(logPath, JSON.stringify({ name, args, _meta: msg.params?._meta ?? null }) + "\\n", "utf8");
 
       if (name === "list_windows") {
         send({
@@ -304,6 +304,10 @@ process.stdin.on("data", (chunk) => {
         const script = String(args.script || "");
         if (!script.includes("const fastExt =")) {
           send({ jsonrpc: "2.0", id: msg.id, result: { isError: true, content: [{ type: "text", text: "Missing fastExt injection" }] } });
+          continue;
+        }
+        if (script.includes("REQUIRE_MCP_META") && !msg.params?._meta?.agyReqId) {
+          send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "Missing required per-request MCP metadata" } });
           continue;
         }
         if (script.includes('"action":"native_uia"')) {
@@ -590,6 +594,62 @@ async function runTests() {
       !hybridScriptCall.args.script.includes('"query":"Upload"'),
       "Hybrid did not re-run step 0 in UIA",
     );
+
+    // 4b. Accidental file-input click without native_uia stays in Engine A and never steals foreground
+    const childCallsBeforeBlock = fs.readFileSync(mockLogPath, "utf8").trim().split(/\r?\n/).length;
+    const blockedRes = await rpc.request("tools/call", {
+      name: "run_browser_pipeline",
+      arguments: {
+        mode: "auto",
+        steps: [{ action: "click", query: "Upload" }],
+      },
+    });
+    const blockedJson = JSON.parse(blockedRes.msg.result.content[0].text);
+    const childCallsAfterBlock = fs.readFileSync(mockLogPath, "utf8").trim().split(/\r?\n/).length;
+    assert.equal(blockedJson.ok, false);
+    assert.equal(blockedJson.routeUsed, "extension-background");
+    assert.equal(blockedJson.focusStolen, false);
+    assert.equal(blockedJson.fallbackToUia, false);
+    assert.equal(blockedJson.reason, "file_dialog_requires_uia_use_upload_file_step");
+    assert.equal(childCallsAfterBlock, childCallsBeforeBlock, "Blocked file-click must make 0 UIA child calls");
+
+    // 4c. BUG-23: callChildTool preserves incoming msg.params._meta for internal child calls
+    const childCallsBeforeMeta = fs.readFileSync(mockLogPath, "utf8").trim().split(/\r?\n/).length;
+    const metaRes = await rpc.request("tools/call", {
+      name: "run_browser_pipeline",
+      _meta: { agyReqId: "req-v239" },
+      arguments: {
+        mode: "uia",
+        steps: [{ action: "click", query: "REQUIRE_MCP_META" }],
+      },
+    });
+    assert.ok(!metaRes.msg.error, `BUG-23 meta call returned JSON-RPC error: ${JSON.stringify(metaRes.msg.error)}`);
+    const metaJson = JSON.parse(metaRes.msg.result.content[0].text);
+    assert.equal(metaJson.ok, true, `BUG-23 Engine B _meta forwarding failed: ${JSON.stringify(metaJson)}`);
+    const callsAfterMeta = fs
+      .readFileSync(mockLogPath, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .slice(childCallsBeforeMeta)
+      .map((l) => JSON.parse(l));
+    assert.ok(callsAfterMeta.some((c) => c.name === "list_windows" && c._meta?.agyReqId === "req-v239"), "list_windows received _meta.agyReqId");
+    assert.ok(callsAfterMeta.some((c) => c.name === "run_script" && c._meta?.agyReqId === "req-v239"), "run_script received _meta.agyReqId");
+
+    // 4d. v1.0.7 single-hop 0-extension fallback routes cleanly to Engine B (uia-background-first)
+    mockWs.close();
+    mockWs = null;
+    await new Promise((r) => setTimeout(r, 80));
+    const fallbackRes = await rpc.request("tools/call", {
+      name: "run_browser_pipeline",
+      arguments: {
+        mode: "auto",
+        steps: [{ action: "click", query: "OfflineButton" }],
+      },
+    });
+    const fallbackJson = JSON.parse(fallbackRes.msg.result.content[0].text);
+    assert.equal(fallbackJson.ok, true, `0-extension fallback failed: ${JSON.stringify(fallbackJson)}`);
+    assert.equal(fallbackJson.routeUsed, "uia-background-first", "0-extension auto mode uses uia-background-first");
+    assert.equal(fallbackJson.reads.uiaRead, "Dashboard Ready", "0-extension fallback executed Engine B");
 
     // 5. Spill-to-disk test: 12,000 B payload -> inline <= 8500 B + spill file inside temp LOCALAPPDATA
     const spillRes = await rpc.request("tools/call", {

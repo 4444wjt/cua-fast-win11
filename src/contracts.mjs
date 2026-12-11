@@ -20,6 +20,7 @@ export const STEP_ACTIONS = Object.freeze([
   "sleep",
   "close_tab",
   "native_uia",
+  "upload_file",
 ]);
 
 function getEnvCaseInsensitive(name) {

@@ -5,10 +5,14 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { BRIDGE_DEFAULT_PORT, BRIDGE_HOST, STEP_ACTIONS } from "../src/contracts.mjs";
+import { shouldAutoRestoreFocus } from "../src/mcp-spill-proxy.mjs";
+import { probeDesktopStateSync, restoreForegroundAndHealTraySync } from "../src/win32-guard.mjs";
 import { runSelfTest } from "../skills/fast-web-ui-click/scripts/fast_click_helper.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -56,6 +60,52 @@ function readRepoFile(relPath) {
   return fs.readFileSync(path.join(REPO_ROOT, relPath), "utf8");
 }
 
+function testWin32Guard() {
+  assert.equal(process.platform, "win32", "Guard timing requires Windows");
+  const original = process.env.CUA_WIN32_PS_FALLBACK;
+  const routes = channel("cua-fast-win11.win32-guard.route");
+  let route;
+  const observe = (value) => { route = value; };
+  const probe = (hwnd) => {
+    route = undefined;
+    const start = performance.now();
+    const value = probeDesktopStateSync(hwnd);
+    return { value, ms: performance.now() - start, route };
+  };
+  routes.subscribe(observe);
+  try {
+    delete process.env.CUA_WIN32_PS_FALLBACK;
+    const first = probe();
+    assert.ok(["once", "pipe"].includes(first.route), "Expected native startup, got " + first.route);
+    const hwnd = first.value.foregroundHwnd;
+    const warm = Array.from({ length: 5 }, () => probe(hwnd));
+    assert.ok(warm.every((r) => r.route === "pipe"), "Warm calls must use the named pipe, including call #2");
+    const times = warm.map((r) => r.ms).sort((a, b) => a - b);
+    assert.ok(times[2] < 15, "Warm probe median must be <15 ms; got " + times[2]);
+
+    process.env.CUA_WIN32_PS_FALLBACK = "1";
+    const rollback = probe(hwnd);
+    assert.equal(rollback.route, "powershell", "Rollback must use a real PowerShell response");
+    // Compare the whole snapshot, including foregroundHwnd, trayTopMost, overlayCount, and cursor fields.
+    // If focus or cursor moved during PowerShell startup, compare window/tray fields strictly and cursor types.
+    if (!isDeepStrictEqual(warm[4].value, rollback.value)) {
+      delete process.env.CUA_WIN32_PS_FALLBACK;
+      const after = probe(hwnd);
+      assert.equal(after.route, "pipe");
+      const stripCursor = ({ cursorX: _x, cursorY: _y, ...rest }) => rest;
+      assert.deepEqual(stripCursor(after.value), stripCursor(rollback.value));
+      assert.equal(typeof rollback.value.cursorX, "number");
+      assert.equal(typeof rollback.value.cursorY, "number");
+    }
+    return `first(${first.route})=${first.ms.toFixed(3)}ms pipe(n=5) min/median/max=` +
+      `${[times[0], times[2], times[4]].map((ms) => ms.toFixed(3)).join("/")}ms powershell=${rollback.ms.toFixed(3)}ms`;
+  } finally {
+    routes.unsubscribe(observe);
+    if (original === undefined) delete process.env.CUA_WIN32_PS_FALLBACK;
+    else process.env.CUA_WIN32_PS_FALLBACK = original;
+  }
+}
+
 function runTierL1() {
   const t0 = Date.now();
   const unit = runSelfTest();
@@ -82,7 +132,7 @@ function runTierL2() {
   );
 
   cases.push(
-    runCase("TC-L2-02", "L2", "STEP_ACTIONS contains all 11 pipeline verbs", () => {
+    runCase("TC-L2-02", "L2", "STEP_ACTIONS contains all 12 pipeline verbs", () => {
       const expected = [
         "open_url",
         "switch_tab",
@@ -95,6 +145,7 @@ function runTierL2() {
         "sleep",
         "close_tab",
         "native_uia",
+        "upload_file",
       ];
       for (const verb of expected) {
         assert.ok(STEP_ACTIONS.includes(verb), `Missing action verb: ${verb}`);
@@ -141,11 +192,16 @@ function runTierL2() {
         assert.ok(bg.includes("data-identifier") && bg.includes('"pointer"'), "Missing OAuth/pointer click guards (BUG-17)");
         assert.ok(bg.includes("tab_not_found:"), "Missing explicit req.tabId failover throw (BUG-18)");
         assert.ok(
+          bg.includes("upload_file") && bg.includes("pageResolveFileUploadTarget"),
+          "Missing Engine A background upload_file executor (BUG-20)",
+        );
+        assert.ok(
           hub.includes("detectBrowserName") && hub.includes("compareSemver"),
           "Missing multi-browser SemVer selection (BUG-16)",
         );
         assert.ok(hub.includes("/api/reload") && hub.includes("reloadExtensions"), "Missing /api/reload endpoint");
-        return "BUG-15..18 combobox + read_fields + multi-profile failover + /api/reload verified";
+        assert.ok(hub.includes("/api/staged-file"), "Missing /api/staged-file loopback endpoint");
+        return "BUG-15..20 combobox + read_fields + multi-profile failover + upload_file + /api/reload verified";
       },
     ),
   );
@@ -170,6 +226,71 @@ function runTierL2() {
     }),
   );
 
+  cases.push(runCase("TC-L2-10", "L2", "Native probe parity, warm named-pipe latency and forced PowerShell rollback", testWin32Guard));
+
+  cases.push(
+    runCase(
+      "TC-L2-11",
+      "L2",
+      "Foreground run_script/direct tool auto-restore policy & GetCursorPos/SetCursorPos round-trip",
+      () => {
+        assert.equal(
+          shouldAutoRestoreFocus("run_script", {
+            script: 'await cua.call("click", { pid: 1, window_id: 2, delivery_mode: "foreground" });',
+          }),
+          true,
+          'Double-quoted "foreground" run_script must enable restoreFocus',
+        );
+        assert.equal(
+          shouldAutoRestoreFocus("run_script", {
+            script: "const m = 'foreground'; await cua.call('press_key', { delivery_mode: m });",
+          }),
+          true,
+          "Single-quoted 'foreground' run_script must enable restoreFocus",
+        );
+        assert.equal(
+          shouldAutoRestoreFocus("run_script", {
+            script: '/* @no-restore-focus */ await cua.call("click", { delivery_mode: "foreground" });',
+          }),
+          false,
+          "@no-restore-focus must opt out of auto-restore",
+        );
+        assert.equal(
+          shouldAutoRestoreFocus("run_script", {
+            script: 'return await cua.call("get_window_state", { pid: 1, window_id: 2 });',
+          }),
+          false,
+          "Read-only run_script without foreground/fastExt/@unocclude must not force restoreFocus",
+        );
+        assert.equal(
+          shouldAutoRestoreFocus("click", { pid: 1, window_id: 2, delivery_mode: "foreground" }),
+          true,
+          "Direct foreground click must enable restoreFocus",
+        );
+        assert.equal(
+          shouldAutoRestoreFocus("run_steps", {
+            steps: [{ tool: "click", args: { delivery_mode: "foreground" } }],
+          }),
+          true,
+          "Foreground step inside run_steps must enable restoreFocus",
+        );
+
+        const snap = probeDesktopStateSync();
+        assert.equal(snap.hasCursor, true, "probeDesktopStateSync must capture GetCursorPos");
+        assert.equal(typeof snap.cursorX, "number");
+        assert.equal(typeof snap.cursorY, "number");
+        const restored = restoreForegroundAndHealTraySync(snap.foregroundHwnd, {
+          restoreCursor: true,
+          prevCursorX: snap.cursorX,
+          prevCursorY: snap.cursorY,
+        });
+        assert.equal(restored.ok, true);
+        assert.equal(restored.cursorRestored, true, "SetCursorPos restoration must return cursorRestored=true");
+        return `cursor=(${snap.cursorX},${snap.cursorY}) cursorRestored=${restored.cursorRestored}`;
+      },
+    ),
+  );
+
   cases.push(
     runCase("TC-L2-07", "L2", "RFC-6455 authenticated WebSocket bridge hub & DOM executor integration", () => {
       const res = runNodeScript("tests/test_bridge_hub.mjs", 45000);
@@ -177,6 +298,24 @@ function runTierL2() {
       assert.ok(String(res.stdout).includes("ALL_BRIDGE_HUB_TESTS_PASSED"), "Missing sentinel output");
       return "ALL_BRIDGE_HUB_TESTS_PASSED";
     }),
+  );
+
+  cases.push(
+    runCase(
+      "TC-L2-12",
+      "L2",
+      "Seeded property invariants (I1-I4), DSH schema checks, and >=100x DOM benchmark",
+      () => {
+        const res = runNodeScript("tests/test_properties_and_bench.mjs", 90000);
+        assert.equal(res.status, 0, `exit=${res.status}: ${res.stderr || res.stdout}`);
+        const out = String(res.stdout || "");
+        assert.ok(out.includes("ALL_PROPERTIES_AND_BENCH_PASSED"), "Missing sentinel output");
+        const firstLine = out.trim().split(/\r?\n/)[0];
+        const summary = JSON.parse(firstLine);
+        assert.ok(summary.bench?.domSpeedupX >= 100, `DOM speedup=${summary.bench?.domSpeedupX}x < 100x`);
+        return `domSpeedup=${summary.bench.domSpeedupX}x (${summary.bench.legacyDomMedianMs}ms->${summary.bench.v2DomMedianMs}ms) lazyMcp=${summary.bench.lazyMcpRpcMs}ms compact=${summary.invariants.I4.compactBytes}B`;
+      },
+    ),
   );
 
   cases.push(
@@ -239,7 +378,7 @@ function runTierL3() {
   }
 
   cases.push(
-    runCase("TC-L3-06", "L3", "MCP eager allowlist and --grant existing-profile parity across configs", () => {
+    runCase("TC-L3-06", "L3", "MCP eager allowlist, lazy startup, and existing-profile grant parity across configs", () => {
       const pluginJson = JSON.parse(readRepoFile("plugin.json"));
       const tplJson = JSON.parse(readRepoFile("mcp_config.template.json"));
       const installPs1 = readRepoFile("install.ps1");
@@ -260,6 +399,10 @@ function runTierL3() {
       assert.ok(tplSrv?.args?.includes("--grant"), "template missing --grant");
       assert.ok(tplSrv?.args?.includes("existing-profile"), "template missing existing-profile");
       assert.ok(installPs1.includes("run_browser_pipeline"), "install.ps1 missing run_browser_pipeline eager entry");
+      assert.ok(pluginSrv?.args?.includes("--lazy-child"), "plugin.json missing --lazy-child");
+      assert.ok(tplSrv?.args?.includes("--lazy-child"), "template missing --lazy-child");
+      assert.equal(installPs1.match(/"--lazy-child"/g)?.length, 3, "Every installer MCP example must use lazy startup");
+      assert.match(installPs1, /^args = \[.*"--compact", "--lazy-child".*\]/m, "Codex example missing compact lazy startup");
       assert.ok(installPs1.includes("--no-overlay"), "install.ps1 missing --no-overlay");
       assert.ok(installPs1.includes("existing-profile"), "install.ps1 missing existing-profile grant arg");
       return "plugin.json + template + install.ps1 in parity";
@@ -281,7 +424,14 @@ function runTierL3() {
   );
 
   cases.push(
-    runCase("TC-L3-08", "L3", "Open-source privacy sanitization and Windows 11-only compliance", () => {
+    runCase("TC-L3-08", "L3", "Open-source privacy, npm extension allowlist, and Windows 11-only compliance", () => {
+      const pkg = JSON.parse(readRepoFile("package.json"));
+      const extensionFiles = pkg.files.filter((file) => /^extension\b/.test(file)).sort();
+      assert.deepEqual(
+        extensionFiles,
+        ["extension/background.js", "extension/bridge-config.example.json", "extension/manifest.json"],
+        "npm must only include the public extension files",
+      );
       const res = runNodeScript("scripts/sanitize_audit.mjs", 30000);
       assert.equal(res.status, 0, `sanitize_audit exit=${res.status}: ${res.stderr || res.stdout}`);
       const audit = JSON.parse(String(res.stdout || "").trim());

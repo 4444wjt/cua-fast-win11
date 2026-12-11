@@ -5,11 +5,11 @@
 | Tier | Scope | Execution Target | Automation & Cases | Entry Command |
 | :--- | :--- | :--- | :--- | :--- |
 | **L1 — Pure Unit & Static Analysis** | UIA node scoring, `isPureIcon`, toggle/expand clickability, static `Text` filtering, `exactOut`, linter, and `runPipeline` script emission | In-process Node.js ESM (`fast_click_helper.mjs`) | **23 automated cases** (`TC-L1-01`..`TC-L1-23`) | `npm test` / `node tests/run_suite.mjs` |
-| **L2 — Security, Bridge & Win32 Guards** | `127.0.0.1:17321` loopback binding, RFC-6455 WS Bearer/Origin checks, peer promotion, MV3 zero-banner manifest, dormant SW wakeup, sleeping-tab reload, `AttachThreadInput`, tray topmost healing, multi-profile routing | In-process + loopback HTTP/WS (`contracts.mjs`, `bg-bridge-hub.mjs`, `win32-guard.mjs`, `extension/background.js`) | **9 automated cases** (`TC-L2-01`..`TC-L2-09`) | `npm test` / `node tests/test_bridge_hub.mjs` |
+| **L2 — Security, Bridge, Pipe Guard & Invariants** | `127.0.0.1:17321` loopback binding, RFC-6455 WS Bearer/Origin checks, peer promotion, MV3 zero-banner manifest, dormant SW wakeup, sleeping-tab reload, C# named-pipe Win32 guard (`<15 ms`), `GetCursorPos`/`SetCursorPos` round-trip, multi-profile routing, seeded invariants `I1`–`I4`, DSH strict JSON Schema, `O(N)` DOM bench (`>=100x`) | In-process + loopback HTTP/WS + native C# daemon (`contracts.mjs`, `bg-bridge-hub.mjs`, `win32-guard.cs`, `win32-guard.mjs`, `extension/background.js`) | **12 automated cases** (`TC-L2-01`..`TC-L2-12`) | `npm test` / `node tests/test_bridge_hub.mjs` |
 | **L3 — Dual-Engine Router, Spill, Identity & Compliance** | Top-6 eager schema byte budgets (`<= 900 B` / `<= 4500 B`), Engine A primary route, Engine A->B fallback, explicit `mode="uia"`, `>8,500 B` spill proxy, config parity, portal HTML identity, open-source privacy & Windows 11-only gate | Child-process MCP stdio JSON-RPC + static/git audits (`mcp-spill-proxy.mjs`, `sanitize_audit.mjs`) | **8 automated cases** (`TC-L3-01`..`TC-L3-08`) | `npm test` / `npm run test:json` |
 | **L4 — Live Interactive Windows 11 E2E** | Real Chromium/Edge browser automation on Windows 11 desktop (`WinSta0\Default`): minimized SPA pipelines, temp background tab lifecycle, native `#32770`/`IFileOpenDialog` fallback, focus & taskbar invariants | Interactive desktop Chromium/Edge + `cua-driver.exe` | **4 live scenarios** (`TC-L4-01`..`TC-L4-04`) | `npm run test:e2e` (`tests/live_win11_e2e.mjs`) |
 
-Total automated regression suite: **40 deterministic cases** (`23 L1 + 9 L2 + 8 L3`), gating every CI build on `windows-latest` across Node 20 and Node 22.
+Total automated regression suite: **43 deterministic cases** (`23 L1 + 12 L2 + 8 L3`), gating every CI build on `windows-latest` across Node 20 and Node 22.
 
 ---
 
@@ -45,15 +45,18 @@ Run via `skills/fast-web-ui-click/scripts/fast_click_helper.mjs --self-test` and
 | `TC-L1-16`..`TC-L1-20` | Closed-loop & pipeline codegen | `buildClosedLoopRunScript` & `buildMultiStepPipelineScript` emission, poll backoff intervals, SPA reload guard, URL normalization |
 | `TC-L1-21`..`TC-L1-23` | Edge/Chromium clickability parity | `rolePrefer` narrowing, `actions=[toggle,expand]` recognition, suppressing static `Text` `[actions=[text]]` false ambiguity against real toggle buttons |
 
-### Tier L2 — Bridge Security, MV3 Lifecycle & Win32 Guard (`TC-L2-01` .. `TC-L2-09`)
+### Tier L2 — Bridge Security, MV3 Lifecycle, Win32 Guard & Invariants (`TC-L2-01` .. `TC-L2-12`)
 
 | Test ID | Assertion | Artifact / Module |
 | :--- | :--- | :--- |
 | `TC-L2-01` | `BRIDGE_HOST === "127.0.0.1"` and `BRIDGE_DEFAULT_PORT === 17321` | `src/contracts.mjs` |
-| `TC-L2-02` | `STEP_ACTIONS` exports exact 11-verb pipeline contract (including `read_fields`) | `src/contracts.mjs` |
+| `TC-L2-02` | `STEP_ACTIONS` exports exact 12-verb pipeline contract (including `read_fields` and `upload_file`) | `src/contracts.mjs` |
 | `TC-L2-03` | `extension/manifest.json` restricts permissions to `["scripting","tabs","alarms"]` (zero `"debugger"` infobar) | `extension/manifest.json` |
 | `TC-L2-04` | Extension SW implements `ROLE_PREFER_SELECTORS`, `candidates` payload, `chrome.tabs` wakeup hooks, `ephemeralTabIds` cleanup, `wakeTabIfNeeded` + transient frame-swap retry, and silent `reload_extension` WS handler | `extension/background.js` |
-| `TC-L2-09` | Engine A and hub support ARIA combobox/option, sibling labels, `read_fields`, `tab_not_found` failover, OAuth/pointer clicks, and `/api/reload` | `extension/background.js`, `src/bg-bridge-hub.mjs` |
+| `TC-L2-09` | Engine A and hub support ARIA combobox/option, sibling labels, `read_fields`, `tab_not_found` failover, OAuth/pointer clicks, `upload_file`, and `/api/reload` | `extension/background.js`, `src/bg-bridge-hub.mjs` |
+| `TC-L2-10` | Native C# 5.0 named-pipe probe parity, warm pipe latency (`<15 ms` median), and forced PowerShell rollback | `src/win32-guard.cs`, `src/win32-guard.mjs` |
+| `TC-L2-11` | Foreground `run_script`/direct tool auto-restore policy & `GetCursorPos`/`SetCursorPos` round-trip | `src/mcp-spill-proxy.mjs`, `src/win32-guard.mjs` |
+| `TC-L2-12` | Seeded property invariants (`I1`–`I4`), DSH strict JSON Schema subset, MCP protocol negotiation, and `>=100x` `O(N)` DOM indexer benchmark | `tests/test_properties_and_bench.mjs` |
 | `TC-L2-05` | Loopback hub enforces Bearer/`Origin` rejection and disables UIA steal on `bridge_timeout` | `src/bg-bridge-hub.mjs` |
 | `TC-L2-06` | Win32 guard implements `AttachThreadInput`, `Invoke-ForceForeground`, `Shell_TrayWnd` heal, and overlay hide | `src/win32-guard.mjs` |
 | `TC-L2-07` | Authenticated RFC-6455 HTTP/WS hub, multi-instance leader->peer auto-promotion, and mocked DOM executor suite (`ALL_BRIDGE_HUB_TESTS_PASSED`) | `tests/test_bridge_hub.mjs` |
@@ -113,7 +116,7 @@ All 18 defects below were uncovered during live real-browser desktop testing on 
 ## 5. Execution & CI Commands
 
 ```powershell
-# Run unified 40-case L1-L3 automated test matrix
+# Run unified 43-case L1-L3 automated test matrix
 npm test
 
 # Emit structured JSON QA report for CI pipelines
