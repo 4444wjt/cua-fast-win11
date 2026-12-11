@@ -64,15 +64,20 @@ function testWin32Guard() {
   assert.equal(process.platform, "win32", "Guard timing requires Windows");
   const original = process.env.CUA_WIN32_PS_FALLBACK;
   const routes = channel("cua-fast-win11.win32-guard.route");
+  const powershellFailures = channel("cua-fast-win11.win32-guard.powershell-failure");
   let route;
+  let powershellFailure;
   const observe = (value) => { route = value; };
+  const observePowershellFailure = (value) => { powershellFailure = value; };
   const probe = (hwnd) => {
     route = undefined;
+    powershellFailure = undefined;
     const start = performance.now();
     const value = probeDesktopStateSync(hwnd);
     return { value, ms: performance.now() - start, route };
   };
   routes.subscribe(observe);
+  powershellFailures.subscribe(observePowershellFailure);
   try {
     delete process.env.CUA_WIN32_PS_FALLBACK;
     const first = probe();
@@ -85,7 +90,11 @@ function testWin32Guard() {
 
     process.env.CUA_WIN32_PS_FALLBACK = "1";
     const rollback = probe(hwnd);
-    assert.equal(rollback.route, "powershell", "Rollback must use a real PowerShell response");
+    const failure = powershellFailure
+      ? `, ${powershellFailure.reason}, timeout ${powershellFailure.timeoutMs} ms`
+      : "";
+    assert.equal(rollback.route, "powershell",
+      `Rollback must use a real PowerShell response (${rollback.ms.toFixed(0)} ms${failure})`);
     // Compare the whole snapshot, including foregroundHwnd, trayTopMost, overlayCount, and cursor fields.
     // If focus or cursor moved during PowerShell startup, compare window/tray fields strictly and cursor types.
     if (!isDeepStrictEqual(warm[4].value, rollback.value)) {
@@ -100,6 +109,7 @@ function testWin32Guard() {
     return `first(${first.route})=${first.ms.toFixed(3)}ms pipe(n=5) min/median/max=` +
       `${[times[0], times[2], times[4]].map((ms) => ms.toFixed(3)).join("/")}ms powershell=${rollback.ms.toFixed(3)}ms`;
   } finally {
+    powershellFailures.unsubscribe(observePowershellFailure);
     routes.unsubscribe(observe);
     if (original === undefined) delete process.env.CUA_WIN32_PS_FALLBACK;
     else process.env.CUA_WIN32_PS_FALLBACK = original;

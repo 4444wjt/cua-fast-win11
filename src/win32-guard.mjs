@@ -6,6 +6,9 @@ import os from "node:os";
 import path from "node:path";
 
 const PS_TIMEOUT_MS = 4500;
+// A cold PowerShell probe must start .NET and compile the Win32 declarations with Add-Type.
+const PS_PROBE_TIMEOUT_MS = 10000;
+const powershellFailureChannel = channel("cua-fast-win11.win32-guard.powershell-failure");
 
 const WIN32_TYPE_DEF = [
   "using System;",
@@ -73,26 +76,29 @@ function Invoke-ForceForeground([IntPtr]$target) {
 }
 `.trim();
 
-function runPowerShellJson(psBody, timeoutMs = PS_TIMEOUT_MS) {
+function runPowerShellJson(psBody, timeoutMs) {
   if (process.platform !== "win32") return null;
   const fullCmd = `${WIN32_PREAMBLE}\n${psBody}`;
+  let reason = "invalid_json";
   try {
     const res = spawnSync(
       "powershell.exe",
       ["-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", fullCmd],
       { windowsHide: true, timeout: timeoutMs, encoding: "utf8" },
     );
-    if (res.error || !res.stdout) return null;
-    const lines = String(res.stdout)
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    for (let i = lines.length - 1; i >= 0; i--) {
-      if (lines[i].startsWith("{") && lines[i].endsWith("}")) {
-        return JSON.parse(lines[i]);
+    if (res.error) {
+      reason = res.error.code || "spawn_failed";
+    } else if (!res.stdout) {
+      reason = `no_output (exit ${res.status})`;
+    } else {
+      const lines = String(res.stdout).split(/\r?\n/);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i].trim();
+        if (line.startsWith("{") && line.endsWith("}")) return JSON.parse(line);
       }
     }
   } catch {}
+  if (powershellFailureChannel.hasSubscribers) powershellFailureChannel.publish({ reason, timeoutMs });
   return null;
 }
 
@@ -276,7 +282,7 @@ function runGuardJson(request, psBody, timeoutMs = PS_TIMEOUT_MS) {
       // Missing compiler/source, denied execution, broken pipe, timeout, etc.: use original implementation.
     }
   }
-  const reply = runPowerShellJson(psBody, timeoutMs);
+  const reply = runPowerShellJson(psBody, request.op === "probe" ? PS_PROBE_TIMEOUT_MS : timeoutMs);
   if (reply && routeChannel.hasSubscribers) routeChannel.publish("powershell");
   return reply;
 }
