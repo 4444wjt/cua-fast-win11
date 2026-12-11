@@ -1,14 +1,14 @@
 # cua-fast-win11
 
-**cua-fast-win11** is a Windows 11 MCP server for **Codex, Google Antigravity, Claude Code, OpenCode, WorkBuddy, and DeepSeek DSH**. It runs several actions on a connected Chrome or Edge tab in one background call and hands off to Windows UI Automation when a workflow reaches a native window.
+**cua-fast-win11** is a Windows 11 MCP server for **Codex, Google Antigravity, Claude Code, OpenCode, WorkBuddy, and DeepSeek DSH**. Use it when a Codex task needs to navigate a browser, fill a form, or read results while you keep working on the desktop. It batches webpage actions in a connected Chrome or Edge profile and can hand off to Windows UI Automation when a workflow reaches a native window.
 
-**English** | [简体中文](./README.zh-CN.md) | [Client Setup](#quick-start-windows-11) | [Comparison](#comparison-with-established-tools) | [Speedup Benchmarks](#speedup-benchmarks-windows-11-measured) | [QA Spec](./docs/TEST_SPECIFICATION.md) | [Fast-Click Skill](./skills/fast-web-ui-click/SKILL.md) | [Changelog](./CHANGELOG.md)
+**English** | [简体中文](./README.zh-CN.md) | [Client Setup](#quick-start-windows-11) | [Comparison](#comparison-with-established-tools) | [Measured Latency](#measured-latency-on-windows-11) | [QA Spec](./docs/TEST_SPECIFICATION.md) | [Fast-Click Skill](./skills/fast-web-ui-click/SKILL.md) | [Changelog](./CHANGELOG.md)
 
 ## What It Solves
 
-- **Too many tool calls for one form.** Batch clicking, typing, waiting, and reading in `run_browser_pipeline`. The extension uses page labels and roles to find controls without taking a screenshot at every step.
-- **The browser interrupts desktop work.** A connected Chrome or Edge profile can run webpage steps in the background, including while minimized. An explicit `tabId` lets the caller target a specific tab in a connected profile.
-- **A browser task reaches a native window.** The same server can hand off to Windows UI Automation, try background input first, and restore focus if foreground input is needed. Ordinary web file inputs can use the extension’s background upload action.
+- **Too many tool calls for one workflow.** Opening a list, filtering it, opening a result, and reading details can all run in one `run_browser_pipeline` call. The extension finds controls using page labels and roles, so each step can run without a screenshot.
+- **Browser automation interrupts your work.** A connected Chrome or Edge profile can run webpage steps and ordinary web uploads in the background. Use `tabId` when you need to target a specific connected tab. Use `mode="extension"` when the workflow must stay on the extension path.
+- **A webpage workflow reaches a native window.** The same MCP server can continue through Windows UI Automation. It tries background input first and attempts to restore focus when foreground input is required.
 - **Large UI snapshots consume the model’s context.** The compact mode limits the initial tool schema, and non-image responses exceeding 8,500 bytes can be saved locally for targeted reading.
 
 ## Comparison With Established Tools
@@ -37,7 +37,7 @@
 | [`docs/TEST_SPECIFICATION.md`](./docs/TEST_SPECIFICATION.md) | 4-tier QA pyramid (`43` L1–L3 cases), 5 Win11 invariants (`INV-*`), and sanitized 18-bug regression ledger |
 | [`tests/`](./tests/run_suite.mjs) | 43-case L1–L3 QA runner (`run_suite.mjs --json`), seeded invariants & DOM bench (`test_properties_and_bench.mjs`), and live desktop E2E (`live_win11_e2e.mjs`) |
 | [`bench/`](./bench/spa-portal.html) | Deterministic `127.0.0.1:18924` SPA benchmark portal & verified JSON telemetry |
-| [`scripts/`](./scripts/setup-extension.mjs) | Loopback secret setup (`setup-extension.mjs`), standalone hub (`run-bridge-hub.mjs`), 7-client sync (`sync_clients.mjs`), and privacy/Win11 audit (`sanitize_audit.mjs`) |
+| [`scripts/`](./scripts/setup-extension.mjs) | Loopback secret setup (`setup-extension.mjs`), standalone hub (`run-bridge-hub.mjs`), client and shared skill sync (`sync_clients.mjs`), and privacy/Win11 audit (`sanitize_audit.mjs`) |
 | [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) | Windows CI matrix (`windows-latest`, Node 20 & 22) |
 | [`CHANGELOG.md`](./CHANGELOG.md) · [`CONTRIBUTING.md`](./CONTRIBUTING.md) · [`SECURITY.md`](./SECURITY.md) | SemVer releases, PR gates (`npm test`), and `127.0.0.1` security model |
 
@@ -66,19 +66,23 @@ The fast route requires the extension to be connected in the target browser prof
 
 ## Usage (`run_browser_pipeline`)
 
-Run multi-step workflows in a single tool call:
+Start the local demo with `npm run bench:server`, then open `http://127.0.0.1:18924/` in the connected browser profile. This pipeline opens the course log and returns its text in one tool call.
 
 ```json
 {
   "name": "run_browser_pipeline",
   "arguments": {
-    "mode": "auto",
+    "mode": "extension",
+    "urlPattern": "127.0.0.1:18924",
     "steps": [
-      { "action": "open_url", "url": "https://example.com/", "newTab": true },
-      { "action": "type", "query": "search", "text": "Windows 11 UIA", "pressEnter": true },
-      { "action": "wait_text", "pattern": "UI Automation", "timeoutMs": 6000 },
-      { "action": "read_text", "key": "summary", "maxChars": 400 },
-      { "action": "close_tab" }
+      {"action": "open_url", "url": "http://127.0.0.1:18924/"},
+      {"action": "click", "query": "进入学堂"},
+      {"action": "click", "query": "我听的课"},
+      {"action": "type", "query": "搜索课程", "text": "Java"},
+      {"action": "click", "query": "面向对象程序设计（Java）"},
+      {"action": "click", "query": "教学日志"},
+      {"action": "wait_text", "pattern": "张教授"},
+      {"action": "read_text", "key": "logText"}
     ]
   }
 }
@@ -87,7 +91,7 @@ Run multi-step workflows in a single tool call:
 - **12 Pipeline Verbs**: `open_url` (`newTab`), `switch_tab`, `click` (`rolePrefer`, `allowMultiple`), `type` (`pressEnter`), `press_key`, `wait_text`, `read_text`, `read_fields`, `sleep`, `close_tab` (`urlPattern`), `native_uia`, `upload_file` (`query`, `filePath`, `4 MB` chunked local-to-page `DataTransfer`). Mode flags: `--browser-only` (`625 B`, DSH `cua_browser`), `--compact` (`3,429 B`), `--lazy-child` (`0` native child spawns until Engine B UIA is needed). Optional `browser` (`"chrome"` | `"edge"`) + `tabId` route deterministically across multiple browsers and Chrome profiles.
 - **Popup Boundary**:
   - **Engine A (`mode="extension"` / default `auto` on `http(s)://`)**: **0 popups, 0 focus steal** (runs with browser minimized or occluded; avoids Chrome 144+ CDP `--autoConnect` approval modals).
-  - **Engine B (`mode="uia"` or fallback on `<input type="file">`, `edge://`, `chrome://`)**: brief Win32 unocclusion only when UIA/OS dialog access is required, restoring exact caller `HWND` focus and taskbar topmost (`0x88`).
+  - **Engine B** handles native Windows UI and internal browser pages. Use `mode="uia"` or a `native_uia` step where appropriate. For a standard web file input, use `upload_file`. Opening a native file picker from an ordinary click in `auto` mode requires explicit `allowUiaFallback`.
 
 ## Architecture
 
@@ -98,14 +102,14 @@ flowchart LR
   Proxy -->|"OS dialogs / mode='uia'"| EngineB["Engine B: cua-driver (--no-overlay + Focus Restore + 0x88)"]
 ```
 
-## Speedup Benchmarks (Windows 11 Measured)
+## Measured Latency on Windows 11
 
 The Windows 11 v2.0.0 release check used an isolated Chromium profile and the local benchmark portal. These figures measure tool execution on that setup.
 
 | Check | Observed result |
 |---|---|
 | Background webpage pipeline | **167 ms** for 8 steps, including navigation, clicking, typing, waiting, and reading |
-| Minimized browser | Remained minimized throughout the background pipeline. Foreground focus stayed with the user’s window. |
+| Minimized browser | The browser was minimized before and after the call. The foreground window was the same at both checks. |
 | Windows UI Automation fallback | **1,020 ms** for its 3-step check, with foreground focus restored |
 
 The checks exercise different operations. They do not establish relative speed against Playwright or pywinauto. [Windows 11 test result](./bench/VERIFIED_DUAL_ENGINE_E2E.json)
@@ -116,7 +120,7 @@ The checks exercise different operations. They do not establish relative speed a
 npm test             # 43-case L1-L3 QA suite (resolver, pipe guard, invariants I1-I4, hub, router/spill, sanitize)
 npm run test:json    # Machine-readable JSON QA report
 npm run test:e2e     # Interactive Windows 11 desktop & Chromium E2E
-npm run sync         # Verify 7-client drift (--check); run `npm run sync:apply` to deploy
+npm run sync         # Check configured clients and the shared .agents skills directory
 npm run hub          # Start standalone 127.0.0.1:17321 persistent MV3 bridge daemon
 npm run bench:server # Start deterministic SPA portal on http://127.0.0.1:18924/
 npm run audit        # Privacy, zero-binary, and Windows 11-only compliance check
