@@ -8,6 +8,9 @@ import path from "node:path";
 const PS_TIMEOUT_MS = 4500;
 // A cold PowerShell probe must start .NET and compile the Win32 declarations with Add-Type.
 const PS_PROBE_TIMEOUT_MS = 10000;
+// A cold native probe may need to load the CLR on a fresh Windows runner.
+// Keep mutating operations and the warm pipe on their existing budgets.
+const NATIVE_PROBE_TIMEOUT_MS = 10000;
 const powershellFailureChannel = channel("cua-fast-win11.win32-guard.powershell-failure");
 
 const WIN32_TYPE_DEF = [
@@ -105,6 +108,15 @@ function runPowerShellJson(psBody, timeoutMs) {
 const helperSource = new URL("./win32-guard.cs", import.meta.url);
 const exeName = "cua-win32-guard-v1.exe";
 const routeChannel = channel("cua-fast-win11.win32-guard.route");
+const nativeFailureChannel = channel("cua-fast-win11.win32-guard.native-failure");
+
+function nativeProcessError(stage, res) {
+  return Object.assign(new Error(stage), {
+    code: res.error?.code,
+    status: res.status,
+    signal: res.signal,
+  });
+}
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 const sleepArray = new Int32Array(new SharedArrayBuffer(4));
 const sleepMs = (ms) => Atomics.wait(sleepArray, 0, 0, ms);
@@ -137,7 +149,7 @@ function ensureCompiled({ source, hash }) {
     const csc = path.join(process.env.SystemRoot, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
     const res = spawnSync(csc, ["/nologo", "/optimize+", "/target:exe", "/r:System.Runtime.Serialization.dll",
       "/out:" + built, cs], { windowsHide: true, timeout: 10000, encoding: "utf8" });
-    if (res.error || res.status !== 0) throw new Error("guard_compile_failed");
+    if (res.error || res.status !== 0) throw nativeProcessError("guard_compile_failed", res);
     fs.writeFileSync(stagedStamp, hash + ":" + sha256(fs.readFileSync(built)));
     try {
       fs.renameSync(built, exe);
@@ -217,11 +229,14 @@ function nativeReply(route, op, reply) {
 
 function runGuardJson(request, psBody, timeoutMs = PS_TIMEOUT_MS) {
   if (process.env.CUA_WIN32_PS_FALLBACK !== "1") {
+    const start = performance.now();
+    let stage = "prepare";
     try {
       const build = nativeBuild();
       pipePrefix ??= "cua-win32-guard-" + os.userInfo().username.replace(/[^a-z0-9_-]/gi, "_") + "-v1";
       const json = JSON.stringify({ ...request, build: build.hash, timeoutMs });
       if (resolvedPipeName) {
+        stage = "pipe";
         let pipeDispatched = false;
         try {
           pipeDispatched = true;
@@ -237,17 +252,26 @@ function runGuardJson(request, psBody, timeoutMs = PS_TIMEOUT_MS) {
           if (err?.code !== "ENOENT" && err?.code !== "EBUSY" && err?.code !== "EPIPE") throw err;
         }
       }
+      stage = "compile";
       const exe = ensureCompiled(build);
+      stage = "once";
+      const onceTimeout = request.op === "probe" ? NATIVE_PROBE_TIMEOUT_MS : timeoutMs;
       const res = spawnSync(exe, ["--once", Buffer.from(json).toString("base64")], {
-        windowsHide: true, encoding: "utf8", timeout: timeoutMs, maxBuffer: 4096,
+        windowsHide: true, encoding: "utf8", timeout: onceTimeout, maxBuffer: 4096,
       });
       if (res.error || res.status !== 0) {
         if (request.op !== "probe" && res.error?.code === "ETIMEDOUT") {
           return { ok: false, reason: "guard_once_timeout" };
         }
-        throw new Error("guard_once_failed");
+        throw nativeProcessError("guard_once_failed", res);
       }
+      stage = "decode";
       const onceReply = JSON.parse(res.stdout);
+      stage = "validate";
+      if (request.op === "probe" && typeof onceReply?.foregroundHwnd !== "number") {
+        throw new Error("guard_invalid_reply");
+      }
+      stage = "warm_pipe";
       const tag = typeof onceReply?.desktopTag === "string" && onceReply.desktopTag ? onceReply.desktopTag : "default";
       const targetPipe = pipePrefix + "-" + tag;
       const warmProbe = JSON.stringify({ op: "probe", hwnd: 0, build: build.hash, timeoutMs: 500 });
@@ -278,8 +302,17 @@ function runGuardJson(request, psBody, timeoutMs = PS_TIMEOUT_MS) {
       }
       if (pipeReady) resolvedPipeName = targetPipe;
       return nativeReply("once", request.op, onceReply);
-    } catch {
-      // Missing compiler/source, denied execution, broken pipe, timeout, etc.: use original implementation.
+    } catch (err) {
+      // Report only structured diagnostics, never subprocess output or local paths.
+      if (nativeFailureChannel.hasSubscribers) {
+        nativeFailureChannel.publish({
+          stage,
+          elapsedMs: Math.round(performance.now() - start),
+          code: err?.code ?? err?.name,
+          status: err?.status ?? null,
+          signal: err?.signal ?? null,
+        });
+      }
     }
   }
   const reply = runPowerShellJson(psBody, request.op === "probe" ? PS_PROBE_TIMEOUT_MS : timeoutMs);

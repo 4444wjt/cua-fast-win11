@@ -65,23 +65,30 @@ function testWin32Guard() {
   const original = process.env.CUA_WIN32_PS_FALLBACK;
   const routes = channel("cua-fast-win11.win32-guard.route");
   const powershellFailures = channel("cua-fast-win11.win32-guard.powershell-failure");
+  const nativeFailures = channel("cua-fast-win11.win32-guard.native-failure");
+  let nativeFailure;
   let route;
   let powershellFailure;
   const observe = (value) => { route = value; };
   const observePowershellFailure = (value) => { powershellFailure = value; };
+  const observeNativeFailure = (value) => { nativeFailure = value; };
   const probe = (hwnd) => {
     route = undefined;
     powershellFailure = undefined;
+    nativeFailure = undefined;
     const start = performance.now();
     const value = probeDesktopStateSync(hwnd);
     return { value, ms: performance.now() - start, route };
   };
   routes.subscribe(observe);
   powershellFailures.subscribe(observePowershellFailure);
+  nativeFailures.subscribe(observeNativeFailure);
   try {
     delete process.env.CUA_WIN32_PS_FALLBACK;
     const first = probe();
-    assert.ok(["once", "pipe"].includes(first.route), "Expected native startup, got " + first.route);
+    const nativeDiagnostic = nativeFailure ? `; native failure ${JSON.stringify(nativeFailure)}` : "";
+    assert.ok(["once", "pipe"].includes(first.route),
+      `Expected native startup, got ${first.route}${nativeDiagnostic}`);
     const hwnd = first.value.foregroundHwnd;
     const warm = Array.from({ length: 5 }, () => probe(hwnd));
     assert.ok(warm.every((r) => r.route === "pipe"), "Warm calls must use the named pipe, including call #2");
@@ -109,6 +116,7 @@ function testWin32Guard() {
     return `first(${first.route})=${first.ms.toFixed(3)}ms pipe(n=5) min/median/max=` +
       `${[times[0], times[2], times[4]].map((ms) => ms.toFixed(3)).join("/")}ms powershell=${rollback.ms.toFixed(3)}ms`;
   } finally {
+    nativeFailures.unsubscribe(observeNativeFailure);
     powershellFailures.unsubscribe(observePowershellFailure);
     routes.unsubscribe(observe);
     if (original === undefined) delete process.env.CUA_WIN32_PS_FALLBACK;
